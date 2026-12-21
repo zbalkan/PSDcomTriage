@@ -19,6 +19,7 @@
         PSData = @{
             Tags       = @('Windows', 'DCOM', 'EventLog', 'Security', 'SysAdmin', 'Triage', 'DFIR')
             ProjectUri = 'https://github.com/zbalkan/PSDcomTriage'
+            LicenseUri = 'https://github.com/zbalkan/PSDcomTriage/blob/main/LICENSE'
         }
     }
 }
