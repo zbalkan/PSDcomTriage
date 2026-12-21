@@ -39,10 +39,9 @@ It never modifies DCOM permissions or registry ownership.
 
 ## Installation & Import
 
-Clone the repository and import the module manifest:
-
 ```powershell
-Import-Module .\src\PSDcomTriage.psd1
+Install-Module -Name PSDcomTriage
+Import-Module -Name PSDcomTriage
 ```
 
 ---
