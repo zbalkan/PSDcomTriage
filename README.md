@@ -119,6 +119,27 @@ In **Event Viewer** (`eventvwr.msc`):
 
 3. Save the view as **Filtered DCOM 10016 Events**.
 
+## Why Not Use Microsoft's Static KB4022522 XML Query?
+
+Microsoft's official troubleshooting article ([Event ID 10016 is logged in Windows / KB4022522](https://learn.microsoft.com/en-us/troubleshoot/windows-client/application-management/event-10016-logged-when-accessing-dcom)) provides a static XML `<Suppress>` query for a handful of older Windows CLSIDs:
+
+```xml
+(
+  Data[@Name='param4'] and Data='{D63B10C5-BB46-4990-A94F-E40B9D520160}' and
+  Data[@Name='param5'] and Data='{9CA88EE3-ACB7-47C8-AFC4-AB702511C276}' and
+  Data[@Name='param8'] and Data='S-1-5-18'
+)
+```
+
+Instead of using that static snippet, `New-Dcom10016Filter` dynamically builds a host-specific filter with `Data[@Name='param4']='...'` syntax for four reasons:
+
+| Limitation in KB4022522's Static Query | How `New-Dcom10016Filter` Solves It |
+| --- | --- |
+| **XPath complexity ceiling:** Windows Event Log XPath 1.0 enforces a strict limit (~32 boolean predicates per query). Writing `Data[@Name='param4'] and Data='{GUID}'` uses **6 predicates per case**, causing Event Viewer to fail with *"The specified query is invalid"* after ~5 clauses. | Binds the attribute and value in a single predicate (`Data[@Name='param4']='{GUID}'`), cutting predicate usage in **half** (3 per case) so twice as many rules fit in a single Custom View. |
+| **Loose node binding:** `Data[@Name='param4'] and Data='{GUID}'` only checks that a node named `param4` exists *and* that *some* `<Data>` node equals `{GUID}`. | Ensures the value belongs to that exact `<Data Name="paramX">` element. |
+| **Static & outdated CLSID list:** Only covers 4 hardcoded CLSIDs and misses modern WinRT out-of-process activations (`Windows.SecurityCenter.*` where `param5='Unavailable'`) and domain/local user SIDs (`S-1-5-21-...`). | Dynamically inspects the host's live System log and local registry (`TrustedInstaller` ownership and OS binary signatures) to suppress only the benign Windows components actually firing on that machine. |
+| **Missing caller (`param8`) pinning:** Some KB4022522 clauses omit `param8`, suppressing that CLSID for *all* callers. | Always pins `param8` to the specific SID(s) that triggered the benign retry, so if a different principal triggers the same CLSID later, it still surfaces. |
+
 ---
 
 ## Classifications
