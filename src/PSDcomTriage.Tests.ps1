@@ -216,6 +216,19 @@ Describe 'PSDcomTriage Pure Functions' {
             }
         }
 
+        It 'Surfaces co-occurring PerUserComOverride and UnquotedServerPath in RemoteActivation Rationale' {
+            InModuleScope PSDcomTriage -Parameters @{ baseCase = $baseCase } {
+                $baseCase.Locality                = 'Remote'
+                $baseCase.Address                 = '10.10.10.50'
+                $baseCase.UserHiveOverride        = 'Present'
+                $baseCase.ImageUnquotedWithSpaces = $true
+                $c = Get-Dcom10016Classification -Case $baseCase
+                $c.Classification | Should -Be 'RemoteActivation'
+                $c.Rationale      | Should -Match 'MITRE T1546\.015'
+                $c.Rationale      | Should -Match 'unquoted with spaces'
+            }
+        }
+
         It 'Classifies PerUserComOverride (High) when user hive shadows machine CLSID' {
             InModuleScope PSDcomTriage -Parameters @{ baseCase = $baseCase } {
                 $baseCase.UserHiveOverride = 'Present'
@@ -278,7 +291,21 @@ Describe 'PSDcomTriage Pure Functions' {
             $xmlText = $cases | New-Dcom10016Filter
             $xmlDoc = [xml]$xmlText
             $xmlDoc.QueryList.Query.Suppress | Should -Not -BeNullOrEmpty
-            ([regex]::Matches($xmlText, '8BC3F05E-D86B-11D0-A075-00C04FB68820')).Count | Should -Be 2
+            ([regex]::Matches($xmlText, "Data\[@Name='param4'\]")).Count | Should -Be 1
+        }
+
+        It 'Escapes XML special characters and strips single quotes in XPath predicates' {
+            $cases = @(
+                [pscustomobject]@{
+                    Clsid   = "Bad'Class&Name<1>"
+                    AppId   = 'Unavailable'
+                    Sid     = 'S-1-5-18'
+                    SidList = @('S-1-5-18')
+                }
+            )
+            $xmlText = $cases | New-Dcom10016Filter
+            { [xml]$xmlText } | Should -Not -Throw
+            $xmlText | Should -Match "Data\[@Name='param4'\]='BadClass&amp;Name&lt;1&gt;'"
         }
     }
 }
