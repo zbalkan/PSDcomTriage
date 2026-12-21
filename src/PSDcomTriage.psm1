@@ -119,6 +119,8 @@ function ConvertFrom-Dcom10016Xml {
 }
 
 function Get-RequiredComMask {
+    <# Per Microsoft "Access Control Lists for COM", AccessPermission uses the same COM_RIGHTS_EXECUTE_LOCAL (0x2)
+       and COM_RIGHTS_EXECUTE_REMOTE (0x4) bits as LaunchPermission. #>
     param([string]$Locality, [string]$Right)
     switch ("$Locality/$Right") {
         'Local/Launch'      { return $script:COM_EXECUTE_LOCAL }
@@ -281,6 +283,8 @@ function Get-Dcom10016Classification {
     if ($Case.Locality -eq 'Remote' -or $remoteAddress) {
         $why = "$($Case.Locality) $($Case.Right) with source address '$($Case.Address)'. This falls outside the local retry pattern Microsoft describes as by design."
         if ($lateral) { $why += " CLSID is $lateral, a documented DCOM lateral-movement vehicle (MITRE T1021.003)." }
+        if ($Case.UserHiveOverride -eq 'Present' -and $Case.ClsidRegistered) { $why += ' Note: Requester hive also shadows this CLSID per user (MITRE T1546.015).' }
+        if ($Case.ImageUnquotedWithSpaces) { $why += " Note: Server command line '$($Case.ServerCommandLine)' is unquoted with spaces." }
         return & $result 'RemoteActivation' 'High' $why 'Investigate' `
             "1) Correlate the source with Security 4624 (logon type 3) and 4648 around $($Case.LastSeen.ToString('u')). 2) Identify the remote tool and its owner. 3) Only if it is sanctioned, grant $rightLabel to $($Case.Account) on AppID $($Case.AppId); otherwise block DCOM from that source."
     }
@@ -835,6 +839,14 @@ function Group-Dcom10016Event {
         }
 }
 
+function ConvertTo-SafeXPathValue {
+    <# Escapes XML entities and strips single quotes so values can be safely embedded in XPath 1.0 single-quoted literals. #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { return '' }
+    $clean = $Value -replace "'", ''
+    return [System.Security.SecurityElement]::Escape($clean)
+}
+
 function New-Dcom10016Filter {
     <#
     .SYNOPSIS
@@ -866,13 +878,14 @@ function New-Dcom10016Filter {
         if (-not $allCases.Count) { return $null }
 
         $clauses = foreach ($c in $allCases) {
-            $parts = @("Data[@Name='param4']='$($c.Clsid)'", "Data[@Name='param5']='$($c.AppId)'")
+            $clsid = ConvertTo-SafeXPathValue $c.Clsid
+            $appId = ConvertTo-SafeXPathValue $c.AppId
+            $parts = @("Data[@Name='param4']='$clsid'", "Data[@Name='param5']='$appId'")
             $sidList = @(if ($c.PSObject.Properties['SidList']) { $c.SidList | Where-Object { $_ } })
             if ($sidList.Count -gt 1) {
-                $parts += '(' + (($sidList | ForEach-Object { "Data[@Name='param8']='$_'" }) -join ' or ') + ')'
-            }
-            elseif ($c.Sid) { $parts += "Data[@Name='param8']='$($c.Sid)'" }
-            '        (' + ($parts -join ' and ') + ')'
+                $parts += '(' + (($sidList | ForEach-Object { "Data[@Name='param8']='$(ConvertTo-SafeXPathValue $_)'" }) -join ' or ') + ')'            }
+            elseif ($c.Sid) { $parts += "Data[@Name='param8']='$(ConvertTo-SafeXPathValue $c.Sid)'" }
+                '        (' + ($parts -join ' and ') + ')'
         }
         $clauses = @($clauses | Select-Object -Unique)
 
