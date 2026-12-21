@@ -1,5 +1,8 @@
 # PSDcomTriage
 
+[![PowerShell Gallery Version](https://img.shields.io/powershellgallery/v/PSDcomTriage)](https://www.powershellgallery.com/packages/PSDcomTriage)
+[![PowerShell Gallery Downloads](https://img.shields.io/powershellgallery/dt/PSDcomTriage)](https://www.powershellgallery.com/packages/PSDcomTriage)
+
 A read-only PowerShell module to group, enrich, and triage **Microsoft-Windows-DistributedCOM Event ID 10016**, and generate Event Viewer XML `<Suppress>` filters for benign OS noise.
 
 ## Why this exists
@@ -91,6 +94,7 @@ Get-Dcom10016Report |
 ```
 
 In **Event Viewer** (`eventvwr.msc`):
+
 1. Right-click **Custom Views** -> **Create Custom View...**
 2. Open the **XML** tab, check **Edit query manually**, and paste the generated XML:
 
@@ -112,6 +116,7 @@ In **Event Viewer** (`eventvwr.msc`):
   </Query>
 </QueryList>
 ```
+
 3. Save the view as **Filtered DCOM 10016 Events**.
 
 ---
@@ -119,7 +124,7 @@ In **Event Viewer** (`eventvwr.msc`):
 ## Classifications
 
 | Classification | Severity | RemediationType | Meaning |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `RemoteActivation` | `High` | `Investigate` | Non-local source address or `Remote` locality (outside KB4022522 local retry behavior; potential T1021.003). |
 | `PerUserComOverride` | `High` | `Investigate` | Requester's user hive (`HKU\<SID>_Classes`) shadows a machine-registered CLSID (potential T1546.015 COM hijack). |
 | `UnquotedServerPath` | `Medium` | `CorrectRegistration` | `LocalServer32` or service `ImagePath` is unquoted and contains spaces. |
