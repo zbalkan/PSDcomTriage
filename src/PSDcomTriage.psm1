@@ -932,7 +932,7 @@ function Get-Dcom10016Report {
         Merge ordinary user accounts (S-1-5-21, not ending in '$') into one case per component.
         AccountList and UserCount keep the members; the per-user hive check runs for every member.
     .OUTPUTS
-        System.Object[]. A non-enumerated array of case objects, or $null when no cases are found.
+        PSCustomObject. Case objects sorted by severity and count, or $null when no cases are found.
     .EXAMPLE
         Get-Dcom10016Report | Where-Object RemediationType -ne 'Suppress' | Format-List Classification, Severity, Rationale, Remediation
     .EXAMPLE
@@ -991,7 +991,7 @@ function Get-Dcom10016Report {
     }
 
     $rank = @{ High = 0; Medium = 1; Low = 2; Info = 3 }
-    return ,@($cases | Sort-Object @{ e = { $rank[$_.Severity] } }, @{ e = 'Count'; Descending = $true })
+    return ($cases | Sort-Object @{ e = { $rank[$_.Severity] } }, @{ e = 'Count'; Descending = $true })
 }
 
 Export-ModuleMember -Function 'Get-Dcom10016Report', 'New-Dcom10016Filter' -Alias 'New-Dcom10016SuppressionQuery'
