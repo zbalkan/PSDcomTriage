@@ -163,6 +163,30 @@ Describe 'PSDcomTriage Pure Functions' {
             }
         }
 
+        It 'Recovers the insertion strings from a ProcessingErrorData payload (records 1554 and 1894)' {
+            InModuleScope PSDcomTriage {
+                $xml = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-DistributedCOM' Guid='{1B562E86-B7AA-4131-BADC-B6F3A001407E}' EventSourceName='DCOM'/><EventID Qualifiers='0'>10016</EventID><TimeCreated SystemTime='2026-12-03T05:37:30.0136927Z'/><EventRecordID>1894</EventRecordID></System><ProcessingErrorData><ErrorCode>13</ErrorCode><DataItemName></DataItemName><EventPayload>6100700070006C00690063006100740069006F006E002D007300700065006300690066006900630000004C006F00630061006C000000410063007400690076006100740069006F006E0000007B00300030003000300030003000300030002D0030003000300030002D0030003000300030002D0030003000300030002D003000300030003000300030003000300030003000300030007D0000007B00320045004400380033004200410041002D0042003200460044002D0034003300420031002D0039003900420046002D004500360031003400390043003600320032003600390032007D0000004E005400200041005500540048004F00520049005400590000004E004500540057004F0052004B0020005300450052005600490043004500000053002D0031002D0035002D003200300000004C006F00630061006C0048006F0073007400200028005500730069006E00670020004C005200500043002900000055006E0061007600610069006C00610062006C006500000055006E0061007600610069006C00610062006C006500000000000000</EventPayload></ProcessingErrorData></Event>"
+                $p = ConvertFrom-Dcom10016Xml -Xml $xml
+                Test-Dcom10016EventComplete -Parsed $p | Should -BeTrue
+                $p.Scope | Should -Be 'Application'
+                $p.Locality | Should -Be 'Local'
+                $p.Right | Should -Be 'Activation'
+                $p.Clsid | Should -Be '{00000000-0000-0000-0000-000000000000}'
+                $p.AppId | Should -Be '{2ED83BAA-B2FD-43B1-99BF-E6149C622692}'
+                $p.Account | Should -Be 'NT AUTHORITY\NETWORK SERVICE'
+                $p.Sid | Should -Be 'S-1-5-20'
+                $p.Address | Should -Be 'LocalHost (Using LRPC)'
+                $p.ContainerSid | Should -Be 'Unavailable'
+            }
+        }
+
+        It 'Ignores a payload that is not UTF-16 hex' {
+            InModuleScope PSDcomTriage {
+                $xml = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><TimeCreated SystemTime='2026-12-03T05:37:30Z'/></System><ProcessingErrorData><ErrorCode>13</ErrorCode><EventPayload>XYZ</EventPayload></ProcessingErrorData></Event>"
+                Test-Dcom10016EventComplete -Parsed (ConvertFrom-Dcom10016Xml -Xml $xml) | Should -BeFalse
+            }
+        }
+
         It 'Resolves the AppID when the CLSID is empty (BUG-04)' {
             InModuleScope PSDcomTriage {
                 Mock Open-HklmKey { $null }

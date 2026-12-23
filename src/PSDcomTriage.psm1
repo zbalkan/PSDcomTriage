@@ -76,6 +76,18 @@ function ConvertFrom-Dcom10016Xml {
         if (-not $name) { $name = "param$index" }
         $values[$name] = $node.InnerText
     }
+    if (-not $values.Count) {
+        # When an event fails to render against the provider manifest, Windows keeps its insertion strings
+        # only as a raw UTF-16LE, NUL-separated payload under ProcessingErrorData (seen with ErrorCode 13).
+        $payload = $doc.SelectSingleNode('/e:Event/e:ProcessingErrorData/e:EventPayload', $ns)
+        if ($payload -and $payload.InnerText -match '^(?:[0-9A-Fa-f]{4})+$') {
+            $hex = $payload.InnerText
+            $bytes = [byte[]]::new($hex.Length / 2)
+            for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($hex.Substring($i * 2, 2), 16) }
+            $strings = [Text.Encoding]::Unicode.GetString($bytes).Split([char]0)
+            for ($i = 0; $i -lt [Math]::Min(11, $strings.Length); $i++) { $values["param$($i + 1)"] = $strings[$i] }
+        }
+    }
     $get = { param($k) if ($values.ContainsKey($k)) { [string]$values[$k] } else { '' } }
 
     $timeNode = $doc.SelectSingleNode('/e:Event/e:System/e:TimeCreated', $ns)
@@ -119,7 +131,7 @@ function ConvertFrom-Dcom10016Xml {
 }
 
 function Test-Dcom10016EventComplete {
-    <# Windows occasionally logs 10016 with no insertion strings (the message shows %1 to %11). An event
+    <# An event whose insertion strings are missing even from its raw payload (the message shows %1 to %11). An event
        needs a requester SID and at least one component identifier: a CLSID (GUID, GUID_NULL or WinRT
        class name) or an AppID GUID, so AppID-only and CLSID-only events still resolve. #>
     param([Parameter(Mandatory)]$Parsed)
