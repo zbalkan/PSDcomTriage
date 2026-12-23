@@ -294,6 +294,20 @@ Describe 'PSDcomTriage Pure Functions' {
             ([regex]::Matches($xmlText, "Data\[@Name='param4'\]")).Count | Should -Be 1
         }
 
+        It 'Selects only DistributedCOM 10016 events so the view lists the remaining 10016 cases' {
+            $cases = @(
+                [pscustomobject]@{
+                    Clsid   = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'
+                    AppId   = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'
+                    Sid     = 'S-1-5-18'
+                    SidList = @('S-1-5-18')
+                }
+            )
+            $xmlDoc = [xml]($cases | New-Dcom10016Filter)
+            $select = $xmlDoc.QueryList.Query.Select.'#text'.Trim()
+            $select | Should -Be "*[System[Provider[@Name='Microsoft-Windows-DistributedCOM'] and (EventID=10016)]]"
+        }
+
         It 'Escapes XML special characters and strips single quotes in XPath predicates' {
             $cases = @(
                 [pscustomobject]@{

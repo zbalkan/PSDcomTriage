@@ -894,7 +894,9 @@ function New-Dcom10016Filter {
         @"
 <QueryList>
   <Query Id="0" Path="System">
-    <Select Path="System">*</Select>
+    <Select Path="System">
+      *[System[Provider[@Name='Microsoft-Windows-DistributedCOM'] and (EventID=10016)]]
+    </Select>
     <Suppress Path="System">
       *[System[Provider[@Name='Microsoft-Windows-DistributedCOM'] and (EventID=10016)]]
       and
