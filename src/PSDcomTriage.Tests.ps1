@@ -464,20 +464,39 @@ Describe 'PSDcomTriage Pure Functions' {
             ([regex]::Matches($xmlText, "Data\[@Name='param4'\]")).Count | Should -Be 2
         }
 
-        It 'Refuses remote cases' {
+        It 'Skips remote cases with a warning' {
             $case = [pscustomobject]@{
                 Clsid = '{49B2791A-B1AE-4C90-9B8E-E860BA07F889}'; AppId = '{7E0423CD-1119-0928-900C-E6D4A52A0715}'; Sid = 'S-1-5-21-1-2-3-1001'
                 Locality = 'Remote'; LocalityRaw = 'Remote'; Address = '10.0.0.5'; ContainerSid = 'Unavailable'
             }
-            { $case | New-Dcom10016Filter } | Should -Throw '*suppresses only local cases*'
+            $xmlText = $case | New-Dcom10016Filter -WarningVariable warn -WarningAction SilentlyContinue
+            $xmlText | Should -BeNullOrEmpty
+            "$warn" | Should -Match 'Skipped 1 case'
         }
 
-        It 'Refuses local cases that carry a non-local source address' {
+        It 'Skips local cases that carry a non-local source address' {
             $case = [pscustomobject]@{
                 Clsid = '{49B2791A-B1AE-4C90-9B8E-E860BA07F889}'; AppId = '{7E0423CD-1119-0928-900C-E6D4A52A0715}'; Sid = 'S-1-5-21-1-2-3-1001'
                 Locality = 'Local'; LocalityRaw = 'Local'; Address = 'LocalHost (Using LRPC), 10.0.0.5'; ContainerSid = 'Unavailable'
             }
-            { $case | New-Dcom10016Filter } | Should -Throw '*suppresses only local cases*'
+            $xmlText = $case | New-Dcom10016Filter -WarningVariable warn -WarningAction SilentlyContinue
+            $xmlText | Should -BeNullOrEmpty
+            "$warn" | Should -Match 'Skipped 1 case'
+        }
+
+        It 'Builds the filter from the valid cases when invalid ones are mixed in' {
+            $good = [pscustomobject]@{
+                Clsid = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'; AppId = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'; Sid = 'S-1-5-18'; SidList = @('S-1-5-18')
+                Locality = 'Local'; LocalityRaw = 'Local'; Address = 'LocalHost (Using LRPC)'; ContainerSid = 'Unavailable'
+            }
+            # An event logged without insertion strings yields a case with no identity at all.
+            $empty = [pscustomobject]@{
+                Clsid = ''; AppId = ''; Sid = ''; SidList = @(); Locality = 'Unknown'; LocalityRaw = ''; Address = ''; ContainerSid = ''
+            }
+            $xmlText = @($good, $empty) | New-Dcom10016Filter -WarningVariable warn -WarningAction SilentlyContinue
+            { [xml]$xmlText } | Should -Not -Throw
+            $xmlText | Should -Match "Data\[@Name='param4'\]='\{8BC3F05E"
+            "$warn" | Should -Match 'Skipped 1 case'
         }
 
         It 'Escapes XML special characters and strips single quotes in XPath predicates' {

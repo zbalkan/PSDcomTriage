@@ -131,9 +131,9 @@ function ConvertFrom-Dcom10016Xml {
 }
 
 function Test-Dcom10016EventComplete {
-    <# An event whose insertion strings are missing even from its raw payload (the message shows %1 to %11). An event
-       needs a requester SID and at least one component identifier: a CLSID (GUID, GUID_NULL or WinRT
-       class name) or an AppID GUID, so AppID-only and CLSID-only events still resolve. #>
+    <# An event can form a case only if it names a requester SID and at least one component: a CLSID
+       (GUID, GUID_NULL or WinRT class name) or an AppID GUID, so AppID-only and CLSID-only events still
+       resolve. Events whose insertion strings are missing even from the raw payload fail this test. #>
     param([Parameter(Mandatory)]$Parsed)
     $hasClsid = -not [string]::IsNullOrWhiteSpace([string]$Parsed.Clsid)
     $hasAppId = [string]$Parsed.AppId -match '^\{[0-9A-Fa-f-]{36}\}$'
@@ -886,7 +886,8 @@ function New-Dcom10016Filter {
         permission wording (param2), so a remote or AppContainer-mismatched event with the same CLSID, AppID
         and SID stays visible. Launch/activation right and permission scope are not matched; they only change
         the ACL verdict, which cannot turn a suppressible case into an attack signal.
-        Cases with a remote or unknown locality, or a non-local source address, are refused.
+        Cases with a remote or unknown locality, a non-local source address or no CLSID, AppID or SID are
+        skipped with a warning, so their events stay visible.
     .PARAMETER Cases
         One or more case objects returned by Get-Dcom10016Report.
     .EXAMPLE
@@ -912,16 +913,21 @@ function New-Dcom10016Filter {
 
         $get = { param($o, $n) if ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
 
-        # A broad CLSID/AppID/SID clause must never hide a remote request, so only local cases are accepted.
-        $rejected = @($allCases | Where-Object {
-                $remoteAddress = @("$(& $get $_ 'Address')" -split ',\s*' | Where-Object { $_ -and $_ -notmatch '(?i)^localhost' }).Count -gt 0
-                (& $get $_ 'Locality') -ne 'Local' -or -not (& $get $_ 'LocalityRaw') -or $remoteAddress
-            })
-        if ($rejected.Count) {
-            $first = $rejected[0]
-            throw ("New-Dcom10016Filter suppresses only local cases, but {0} case(s) are remote, have an unknown locality or carry a non-local source address (first: CLSID {1}, locality '{2}', address '{3}'). Pipe only cases with RemediationType -eq 'Suppress'." -f
-                $rejected.Count, (& $get $first 'Clsid'), (& $get $first 'Locality'), (& $get $first 'Address'))
+        # A broad CLSID/AppID/SID clause must never hide a remote request, so only complete local cases are
+        # suppressed. Skipping a case leaves its events visible, which is the safe direction.
+        $isSuppressible = {
+            $remoteAddress = @("$(& $get $_ 'Address')" -split ',\s*' | Where-Object { $_ -and $_ -notmatch '(?i)^localhost' }).Count -gt 0
+            (& $get $_ 'Locality') -eq 'Local' -and (& $get $_ 'LocalityRaw') -and -not $remoteAddress -and
+            (& $get $_ 'Clsid') -and (& $get $_ 'AppId') -and ((& $get $_ 'Sid') -or @(& $get $_ 'SidList' | Where-Object { $_ }).Count)
         }
+        $skipped = @($allCases | Where-Object { -not (& $isSuppressible) })
+        if ($skipped.Count) {
+            $first = $skipped[0]
+            Write-Warning ("Skipped {0} case(s) that are remote, incomplete or carry a non-local source address; their events stay visible (first: CLSID '{1}', locality '{2}', address '{3}'). Pipe cases with RemediationType -eq 'Suppress' to avoid this." -f
+                $skipped.Count, (& $get $first 'Clsid'), (& $get $first 'Locality'), (& $get $first 'Address'))
+        }
+        $allCases = @($allCases | Where-Object { & $isSuppressible })
+        if (-not $allCases.Count) { return $null }
 
         $localityValues = @($allCases | ForEach-Object { ConvertTo-SafeXPathValue $_.LocalityRaw } | Select-Object -Unique)
         $localityPredicate = '(' + (($localityValues | ForEach-Object { "Data[@Name='param2']='$_'" }) -join ' or ') + ')'
@@ -1046,7 +1052,7 @@ function Get-Dcom10016Report {
         if (Test-Dcom10016EventComplete -Parsed $p) { $p } else { $skipped.Add([string]$e.RecordId) }
     }
     if ($skipped.Count) {
-        Write-Warning "Skipped $($skipped.Count) 10016 event(s) that name no requester SID or no component (CLSID or AppID), usually because they were logged without insertion strings (RecordId $($skipped -join ', '))."
+        Write-Warning "Skipped $($skipped.Count) 10016 event(s) that name no requester SID or no component (CLSID or AppID), usually because their insertion strings are missing even from the raw payload (RecordId $($skipped -join ', '))."
     }
 
     $script:TrustCache = @{}
