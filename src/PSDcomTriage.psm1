@@ -118,6 +118,16 @@ function ConvertFrom-Dcom10016Xml {
     }
 }
 
+function Test-Dcom10016EventComplete {
+    <# Windows occasionally logs 10016 with no insertion strings (the message shows %1 to %11). An event
+       needs a requester SID and at least one component identifier: a CLSID (GUID, GUID_NULL or WinRT
+       class name) or an AppID GUID, so AppID-only and CLSID-only events still resolve. #>
+    param([Parameter(Mandatory)]$Parsed)
+    $hasClsid = -not [string]::IsNullOrWhiteSpace([string]$Parsed.Clsid)
+    $hasAppId = [string]$Parsed.AppId -match '^\{[0-9A-Fa-f-]{36}\}$'
+    return [bool]((-not [string]::IsNullOrWhiteSpace([string]$Parsed.Sid)) -and ($hasClsid -or $hasAppId))
+}
+
 function Get-RequiredComMask {
     <# Per Microsoft "Access Control Lists for COM", AccessPermission uses the same COM_RIGHTS_EXECUTE_LOCAL (0x2)
        and COM_RIGHTS_EXECUTE_REMOTE (0x4) bits as LaunchPermission. #>
@@ -462,8 +472,10 @@ function Get-ComRegistration {
         LaunchPermission = $null; AccessPermission = $null
         RunAs = $null; LocalService = $null; DllSurrogate = $null
     }
+    # An empty or path-like CLSID would open the CLSID root (or another key) instead of a class key.
+    $clsidLookup = if ([string]::IsNullOrWhiteSpace($Clsid) -or $Clsid -match '\\') { @() } else { @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32) }
 
-    foreach ($view in [Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32) {
+    foreach ($view in $clsidLookup) {
         $key = Open-HklmKey "SOFTWARE\Classes\CLSID\$Clsid" $view
         if (-not $key) { continue }
         try {
@@ -514,7 +526,7 @@ function Get-ComRegistration {
     }
 
     # MSIX/AppX servers register here, not under Classes\CLSID; subkey names are package full names.
-    $packaged = Open-HklmKey "SOFTWARE\Classes\PackagedCom\ClassIndex\$Clsid" ([Microsoft.Win32.RegistryView]::Registry64)
+    $packaged = if ($isGuid) { Open-HklmKey "SOFTWARE\Classes\PackagedCom\ClassIndex\$Clsid" ([Microsoft.Win32.RegistryView]::Registry64) } else { $null }
     if ($packaged) {
         try { $reg.PackagedComPackage = (@($packaged.GetSubKeyNames()) -join ', ') }
         finally { $packaged.Dispose() }
@@ -1014,9 +1026,15 @@ function Get-Dcom10016Report {
     }
     if (-not $events.Count) { Write-Verbose "No DCOM 10016 events in the last $Days day(s)."; return $null }
 
+    $skipped = [System.Collections.Generic.List[string]]::new()
     $parsed = foreach ($e in $events) {
-        try { ConvertFrom-Dcom10016Xml -Xml $e.ToXml() }
-        catch { Write-Warning "Skipping unparsable event RecordId $($e.RecordId): $($_.Exception.Message)" }
+        $p = $null
+        try { $p = ConvertFrom-Dcom10016Xml -Xml $e.ToXml() }
+        catch { Write-Warning "Skipping unparsable event RecordId $($e.RecordId): $($_.Exception.Message)"; continue }
+        if (Test-Dcom10016EventComplete -Parsed $p) { $p } else { $skipped.Add([string]$e.RecordId) }
+    }
+    if ($skipped.Count) {
+        Write-Warning "Skipped $($skipped.Count) 10016 event(s) that name no requester SID or no component (CLSID or AppID), usually because they were logged without insertion strings (RecordId $($skipped -join ', '))."
     }
 
     $script:TrustCache = @{}

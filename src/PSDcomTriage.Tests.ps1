@@ -86,6 +86,103 @@ Describe 'PSDcomTriage Pure Functions' {
         }
     }
 
+    Context 'Events without insertion strings' {
+        It 'Marks an event with empty insertion strings as incomplete' {
+            InModuleScope PSDcomTriage {
+                $xml = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <TimeCreated SystemTime="2026-12-02T18:25:29.0000000Z" />
+  </System>
+  <EventData>
+    <Data Name="param1"></Data><Data Name="param2"></Data><Data Name="param3"></Data>
+    <Data Name="param4"></Data><Data Name="param5"></Data><Data Name="param6"></Data>
+    <Data Name="param7"></Data><Data Name="param8"></Data><Data Name="param9"></Data>
+    <Data Name="param10"></Data><Data Name="param11"></Data>
+  </EventData>
+</Event>
+'@
+                Test-Dcom10016EventComplete -Parsed (ConvertFrom-Dcom10016Xml -Xml $xml) | Should -BeFalse
+            }
+        }
+
+        It 'Marks an event without EventData as incomplete' {
+            InModuleScope PSDcomTriage {
+                $xml = '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><TimeCreated SystemTime="2026-12-03T05:37:30.0000000Z" /></System></Event>'
+                Test-Dcom10016EventComplete -Parsed (ConvertFrom-Dcom10016Xml -Xml $xml) | Should -BeFalse
+            }
+        }
+
+        It 'Keeps events that name a SID and either a CLSID or an AppID (BUG-04 to BUG-07)' {
+            InModuleScope PSDcomTriage {
+                $appIdOnly = [pscustomobject]@{ Clsid = ''; AppId = '{2ED83BAA-B2FD-43B1-99BF-E6149C622692}'; Sid = 'S-1-5-20' }
+                $nullClsid = [pscustomobject]@{ Clsid = '{00000000-0000-0000-0000-000000000000}'; AppId = '{2ED83BAA-B2FD-43B1-99BF-E6149C622692}'; Sid = 'S-1-5-20' }
+                $clsidOnly = [pscustomobject]@{ Clsid = '{9EA82395-E31B-41CA-8DF7-EC1CEE7194DF}'; AppId = ''; Sid = 'S-1-5-20' }
+                $winRt = [pscustomobject]@{ Clsid = 'Windows.SecurityCenter.WscBrokerManager'; AppId = 'Unavailable'; Sid = 'S-1-5-18' }
+                $noSid = [pscustomobject]@{ Clsid = '{9EA82395-E31B-41CA-8DF7-EC1CEE7194DF}'; AppId = '{2ED83BAA-B2FD-43B1-99BF-E6149C622692}'; Sid = '' }
+                Test-Dcom10016EventComplete -Parsed $appIdOnly | Should -BeTrue
+                Test-Dcom10016EventComplete -Parsed $nullClsid | Should -BeTrue
+                Test-Dcom10016EventComplete -Parsed $clsidOnly | Should -BeTrue
+                Test-Dcom10016EventComplete -Parsed $winRt | Should -BeTrue
+                Test-Dcom10016EventComplete -Parsed $noSid | Should -BeFalse
+            }
+        }
+
+        It 'Parses record 431 (AppID-only WaaSMedicSvc activation) as a complete local event (BUG-15)' {
+            InModuleScope PSDcomTriage {
+                $xml = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-DistributedCOM" Guid="{1B562E86-B7AA-4131-BADC-B6F3A001407E}" EventSourceName="DCOM" />
+    <EventID Qualifiers="0">10016</EventID>
+    <TimeCreated SystemTime="2026-12-02T15:56:20.2551517Z" />
+    <EventRecordID>431</EventRecordID>
+  </System>
+  <EventData>
+    <Data Name="param1">application-specific</Data>
+    <Data Name="param2">Local</Data>
+    <Data Name="param3">Activation</Data>
+    <Data Name="param4">{00000000-0000-0000-0000-000000000000}</Data>
+    <Data Name="param5">{2ED83BAA-B2FD-43B1-99BF-E6149C622692}</Data>
+    <Data Name="param6">NT AUTHORITY</Data>
+    <Data Name="param7">NETWORK SERVICE</Data>
+    <Data Name="param8">S-1-5-20</Data>
+    <Data Name="param9">LocalHost (Using LRPC)</Data>
+    <Data Name="param10">Unavailable</Data>
+    <Data Name="param11">Unavailable</Data>
+  </EventData>
+</Event>
+'@
+                $p = ConvertFrom-Dcom10016Xml -Xml $xml
+                Test-Dcom10016EventComplete -Parsed $p | Should -BeTrue
+                $p.Clsid | Should -Be '{00000000-0000-0000-0000-000000000000}'
+                $p.AppId | Should -Be '{2ED83BAA-B2FD-43B1-99BF-E6149C622692}'
+                $p.Sid | Should -Be 'S-1-5-20'
+                $p.Locality | Should -Be 'Local'
+                $p.Right | Should -Be 'Activation'
+            }
+        }
+
+        It 'Resolves the AppID when the CLSID is empty (BUG-04)' {
+            InModuleScope PSDcomTriage {
+                Mock Open-HklmKey { $null }
+                $null = Get-ComRegistration -Clsid '' -AppId '{2ED83BAA-B2FD-43B1-99BF-E6149C622692}'
+                Should -Invoke Open-HklmKey -Times 1 -Scope It -ParameterFilter { $SubKey -eq 'SOFTWARE\Classes\AppID\{2ED83BAA-B2FD-43B1-99BF-E6149C622692}' -and $View -eq [Microsoft.Win32.RegistryView]::Registry64 }
+                Should -Invoke Open-HklmKey -Times 0 -Scope It -ParameterFilter { $SubKey -like 'SOFTWARE\Classes\CLSID*' -or $SubKey -like '*PackagedCom*' }
+            }
+        }
+
+        It 'Never opens the CLSID or PackagedCom root for an empty CLSID' {
+            InModuleScope PSDcomTriage {
+                Mock Open-HklmKey { $null }
+                $reg = Get-ComRegistration -Clsid '' -AppId ''
+                $reg.ClsidRegistered | Should -BeFalse
+                $reg.PackagedComPackage | Should -BeNullOrEmpty
+                Should -Invoke Open-HklmKey -Times 0 -Scope It -ParameterFilter { $SubKey -like 'SOFTWARE\Classes\CLSID*' -or $SubKey -like '*PackagedCom*' }
+            }
+        }
+    }
+
     Context 'COM Bitmask Helpers (Get-RequiredComMask, Get-EffectiveComMask, Format-ComMask)' {
         It 'Maps Locality and Right to the expected COM bitmask' {
             InModuleScope PSDcomTriage {
