@@ -85,9 +85,15 @@ In **Event Viewer** (`eventvwr.msc`) -> **Custom Views** -> **Create Custom View
       *[System[Provider[@Name='Microsoft-Windows-DistributedCOM'] and (EventID=10016)]]
       and
       *[EventData[
-        (Data[@Name='param4']='{8BC3F05E-D86B-11D0-A075-00C04FB68820}' and Data[@Name='param5']='{8BC3F05E-D86B-11D0-A075-00C04FB68820}' and Data[@Name='param8']='S-1-5-21-0000000000-00000000-0000000000-1001')
-        or
-        (Data[@Name='param4']='Windows.SecurityCenter.WscBrokerManager' and Data[@Name='param5']='Unavailable' and Data[@Name='param8']='S-1-5-18')
+        (Data[@Name='param2']='Local')
+        and
+        (
+          (Data[@Name='param11']='Unavailable' and (
+            (Data[@Name='param4']='{8BC3F05E-D86B-11D0-A075-00C04FB68820}' and Data[@Name='param5']='{8BC3F05E-D86B-11D0-A075-00C04FB68820}' and Data[@Name='param8']='S-1-5-21-0000000000-00000000-0000000000-1001')
+            or
+            (Data[@Name='param4']='Windows.SecurityCenter.WscBrokerManager' and Data[@Name='param5']='Unavailable' and Data[@Name='param8']='S-1-5-18')
+          ))
+        )
       ]]
     </Suppress>
   </Query>

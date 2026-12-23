@@ -276,15 +276,23 @@ Describe 'PSDcomTriage Pure Functions' {
                 [pscustomobject]@{
                     Clsid   = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'
                     AppId   = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'
-                    Sid     = 'S-1-5-18'
-                    SidList = @('S-1-5-18')
+                    Sid          = 'S-1-5-18'
+                    SidList      = @('S-1-5-18')
+                    Locality     = 'Local'
+                    LocalityRaw  = 'Local'
+                    Address      = 'LocalHost (Using LRPC)'
+                    ContainerSid = 'Unavailable'
                 }
                 # Duplicate CLSID/AppID/SID from a different Scope/Right
                 [pscustomobject]@{
                     Clsid   = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'
                     AppId   = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'
-                    Sid     = 'S-1-5-18'
-                    SidList = @('S-1-5-18')
+                    Sid          = 'S-1-5-18'
+                    SidList      = @('S-1-5-18')
+                    Locality     = 'Local'
+                    LocalityRaw  = 'Local'
+                    Address      = 'LocalHost (Using LRPC)'
+                    ContainerSid = 'Unavailable'
                 }
             )
 
@@ -299,8 +307,12 @@ Describe 'PSDcomTriage Pure Functions' {
                 [pscustomobject]@{
                     Clsid   = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'
                     AppId   = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'
-                    Sid     = 'S-1-5-18'
-                    SidList = @('S-1-5-18')
+                    Sid          = 'S-1-5-18'
+                    SidList      = @('S-1-5-18')
+                    Locality     = 'Local'
+                    LocalityRaw  = 'Local'
+                    Address      = 'LocalHost (Using LRPC)'
+                    ContainerSid = 'Unavailable'
                 }
             )
             $xmlDoc = [xml]($cases | New-Dcom10016Filter)
@@ -308,13 +320,56 @@ Describe 'PSDcomTriage Pure Functions' {
             $select | Should -Be "*[System[Provider[@Name='Microsoft-Windows-DistributedCOM'] and (EventID=10016)]]"
         }
 
+        It 'Limits suppression to the observed local wording and keeps container groups apart' {
+            $base = @{
+                Clsid       = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'
+                AppId       = '{8BC3F05E-D86B-11D0-A075-00C04FB68820}'
+                Sid         = 'S-1-5-21-1-2-3-1001'
+                SidList     = @('S-1-5-21-1-2-3-1001')
+                Locality    = 'Local'
+                LocalityRaw = 'Local'
+                Address     = 'LocalHost (Using LRPC)'
+            }
+            $cases = @(
+                [pscustomobject]($base + @{ ContainerSid = 'Unavailable' })
+                [pscustomobject]($base + @{ ContainerSid = 'S-1-15-2-1-2-3' })
+            )
+            $xmlText = $cases | New-Dcom10016Filter
+            { [xml]$xmlText } | Should -Not -Throw
+            ([regex]::Matches($xmlText, "Data\[@Name='param2'\]='Local'")).Count | Should -Be 1
+            $xmlText | Should -Match "Data\[@Name='param11'\]='Unavailable'"
+            $xmlText | Should -Match "Data\[@Name='param11'\]='S-1-15-2-1-2-3'"
+            # The same CLSID/AppID/SID clause appears once per container group, never merged across them.
+            ([regex]::Matches($xmlText, "Data\[@Name='param4'\]")).Count | Should -Be 2
+        }
+
+        It 'Refuses remote cases' {
+            $case = [pscustomobject]@{
+                Clsid = '{49B2791A-B1AE-4C90-9B8E-E860BA07F889}'; AppId = '{7E0423CD-1119-0928-900C-E6D4A52A0715}'; Sid = 'S-1-5-21-1-2-3-1001'
+                Locality = 'Remote'; LocalityRaw = 'Remote'; Address = '10.0.0.5'; ContainerSid = 'Unavailable'
+            }
+            { $case | New-Dcom10016Filter } | Should -Throw '*suppresses only local cases*'
+        }
+
+        It 'Refuses local cases that carry a non-local source address' {
+            $case = [pscustomobject]@{
+                Clsid = '{49B2791A-B1AE-4C90-9B8E-E860BA07F889}'; AppId = '{7E0423CD-1119-0928-900C-E6D4A52A0715}'; Sid = 'S-1-5-21-1-2-3-1001'
+                Locality = 'Local'; LocalityRaw = 'Local'; Address = 'LocalHost (Using LRPC), 10.0.0.5'; ContainerSid = 'Unavailable'
+            }
+            { $case | New-Dcom10016Filter } | Should -Throw '*suppresses only local cases*'
+        }
+
         It 'Escapes XML special characters and strips single quotes in XPath predicates' {
             $cases = @(
                 [pscustomobject]@{
                     Clsid   = "Bad'Class&Name<1>"
                     AppId   = 'Unavailable'
-                    Sid     = 'S-1-5-18'
-                    SidList = @('S-1-5-18')
+                    Sid          = 'S-1-5-18'
+                    SidList      = @('S-1-5-18')
+                    Locality     = 'Local'
+                    LocalityRaw  = 'Local'
+                    Address      = 'LocalHost (Using LRPC)'
+                    ContainerSid = 'Unavailable'
                 }
             )
             $xmlText = $cases | New-Dcom10016Filter

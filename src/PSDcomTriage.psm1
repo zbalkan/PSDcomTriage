@@ -826,6 +826,7 @@ function Group-Dcom10016Event {
                 RequesterKind       = Get-RequesterKind -Sid $first.Sid -ContainerSid $first.ContainerSid
                 Scope               = $first.Scope
                 Locality            = $first.Locality
+                LocalityRaw         = $first.LocalityRaw
                 Right               = $first.Right
                 MessageRight        = ('{0} / {1} / {2}' -f $first.ScopeRaw, $first.LocalityRaw, $first.RightRaw)
                 # Not $items.Address: arrays have a native Address() method that shadows member enumeration.
@@ -856,6 +857,12 @@ function New-Dcom10016Filter {
     .DESCRIPTION
         Accepts DCOM 10016 case objects (typically filtered to RemediationType -eq 'Suppress')
         and builds an Event Viewer Custom View XML query using exact per-field predicates (KB4022522 format).
+        Each clause matches CLSID (param4), AppID (param5) and caller SID (param8). Clauses are grouped by the
+        observed AppContainer SID (param11), and the whole suppression is limited to the observed local
+        permission wording (param2), so a remote or AppContainer-mismatched event with the same CLSID, AppID
+        and SID stays visible. Launch/activation right and permission scope are not matched; they only change
+        the ACL verdict, which cannot turn a suppressible case into an attack signal.
+        Cases with a remote or unknown locality, or a non-local source address, are refused.
     .PARAMETER Cases
         One or more case objects returned by Get-Dcom10016Report.
     .EXAMPLE
@@ -879,17 +886,39 @@ function New-Dcom10016Filter {
     end {
         if (-not $allCases.Count) { return $null }
 
-        $clauses = foreach ($c in $allCases) {
-            $clsid = ConvertTo-SafeXPathValue $c.Clsid
-            $appId = ConvertTo-SafeXPathValue $c.AppId
-            $parts = @("Data[@Name='param4']='$clsid'", "Data[@Name='param5']='$appId'")
-            $sidList = @(if ($c.PSObject.Properties['SidList']) { $c.SidList | Where-Object { $_ } })
-            if ($sidList.Count -gt 1) {
-                $parts += '(' + (($sidList | ForEach-Object { "Data[@Name='param8']='$(ConvertTo-SafeXPathValue $_)'" }) -join ' or ') + ')'            }
-            elseif ($c.Sid) { $parts += "Data[@Name='param8']='$(ConvertTo-SafeXPathValue $c.Sid)'" }
-                '        (' + ($parts -join ' and ') + ')'
+        $get = { param($o, $n) if ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+
+        # A broad CLSID/AppID/SID clause must never hide a remote request, so only local cases are accepted.
+        $rejected = @($allCases | Where-Object {
+                $remoteAddress = @("$(& $get $_ 'Address')" -split ',\s*' | Where-Object { $_ -and $_ -notmatch '(?i)^localhost' }).Count -gt 0
+                (& $get $_ 'Locality') -ne 'Local' -or -not (& $get $_ 'LocalityRaw') -or $remoteAddress
+            })
+        if ($rejected.Count) {
+            $first = $rejected[0]
+            throw ("New-Dcom10016Filter suppresses only local cases, but {0} case(s) are remote, have an unknown locality or carry a non-local source address (first: CLSID {1}, locality '{2}', address '{3}'). Pipe only cases with RemediationType -eq 'Suppress'." -f
+                $rejected.Count, (& $get $first 'Clsid'), (& $get $first 'Locality'), (& $get $first 'Address'))
         }
-        $clauses = @($clauses | Select-Object -Unique)
+
+        $localityValues = @($allCases | ForEach-Object { ConvertTo-SafeXPathValue $_.LocalityRaw } | Select-Object -Unique)
+        $localityPredicate = '(' + (($localityValues | ForEach-Object { "Data[@Name='param2']='$_'" }) -join ' or ') + ')'
+
+        # Grouping by container costs one predicate per distinct container instead of one per clause.
+        $containerBlocks = foreach ($group in ($allCases | Group-Object -Property { [string](& $get $_ 'ContainerSid') })) {
+            $clauses = foreach ($c in $group.Group) {
+                $clsid = ConvertTo-SafeXPathValue $c.Clsid
+                $appId = ConvertTo-SafeXPathValue $c.AppId
+                $parts = @("Data[@Name='param4']='$clsid'", "Data[@Name='param5']='$appId'")
+                $sidList = @(if ($c.PSObject.Properties['SidList']) { $c.SidList | Where-Object { $_ } })
+                if ($sidList.Count -gt 1) {
+                    $parts += '(' + (($sidList | ForEach-Object { "Data[@Name='param8']='$(ConvertTo-SafeXPathValue $_)'" }) -join ' or ') + ')'
+                }
+                elseif ($c.Sid) { $parts += "Data[@Name='param8']='$(ConvertTo-SafeXPathValue $c.Sid)'" }
+                '            (' + ($parts -join ' and ') + ')'
+            }
+            $clauses = @($clauses | Select-Object -Unique)
+            $container = ConvertTo-SafeXPathValue $group.Name
+            "          (Data[@Name='param11']='$container' and (`n" + ($clauses -join "`n            or`n") + "`n          ))"
+        }
 
         @"
 <QueryList>
@@ -901,7 +930,11 @@ function New-Dcom10016Filter {
       *[System[Provider[@Name='Microsoft-Windows-DistributedCOM'] and (EventID=10016)]]
       and
       *[EventData[
-$($clauses -join "`n        or`n")
+        $localityPredicate
+        and
+        (
+$($containerBlocks -join "`n          or`n")
+        )
       ]]
     </Suppress>
   </Query>
