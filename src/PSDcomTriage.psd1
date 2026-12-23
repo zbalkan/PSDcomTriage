@@ -1,11 +1,12 @@
 @{
     RootModule           = 'PSDcomTriage.psm1'
-    ModuleVersion        = '1.1.1'
+    ModuleVersion        = '1.2.0'
     GUID                 = 'a847e9b2-6c1d-4e9f-9b3a-7f2d1c8e5a40'
     Author               = 'Zafer Balkan'
     Description          = 'Read-only triage, enrichment, and Event Viewer XML filter generator for Windows DCOM Event ID 10016.'
     PowerShellVersion    = '5.1'
     CompatiblePSEditions = @('Desktop', 'Core')
+    FormatsToProcess     = @('PSDcomTriage.Format.ps1xml')
     FunctionsToExport    = @(
         'Get-Dcom10016Report',
         'New-Dcom10016Filter'

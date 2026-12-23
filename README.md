@@ -35,23 +35,23 @@ Import-Module -Name PSDcomTriage
 
 ## Usage
 
-### 1. View all triaged cases grouped by component
+By default, `Get-Dcom10016Report` prints a compact table with `Severity`, `Classification`, `RemediationType`, `Count`, `Account` and `DisplayName`. `Format-List` adds the source address, last occurrence, rationale and remediation. Every enrichment property (registration, server image, signer, ACL and hive checks) remains on the object, so you can expand it when needed:
+
+```powershell
+Get-Dcom10016Report                    # compact table
+Get-Dcom10016Report | Format-List      # verdict with rationale and remediation
+Get-Dcom10016Report | Format-List *    # every property
+Get-Dcom10016Report | Select-Object *  # every property, for export or further filtering
+```
+
+### 1. Find the cases that generate the most events
+
+`Count` is the number of 10016 events behind each case, so sorting on it shows where the noise comes from:
 
 ```powershell
 Get-Dcom10016Report |
-    Select-Object Severity, RemediationType, Account, DisplayName, Rationale |
-    Group-Object DisplayName |
-    Sort-Object Count -Descending
-```
-
-```text
-Count Name                                      Group
------ ----                                      -----
-   14 Windows Management and Instrumentation    {@{Severity=Info; RemediationType=Suppress; Account=DOMAIN\user; ...}}
-    1 ImmersiveShell                            {@{Severity=Info; RemediationType=Suppress; Account=LOCAL SERVICE; ...}}
-    1 PerAppRuntimeBroker                       {@{Severity=Info; RemediationType=Suppress; Account=DOMAIN\user; ...}}
-    1 Windows.SecurityCenter.SecurityAppBroker  {@{Severity=Info; RemediationType=Suppress; Account=SYSTEM; ...}}
-    1 Windows.SecurityCenter.WscBrokerManager   {@{Severity=Info; RemediationType=Suppress; Account=SYSTEM; ...}}
+    Sort-Object Count -Descending |
+    Select-Object -First 10
 ```
 
 ### 2. Show only cases that require attention (exclude `WindowsByDesign` noise)
@@ -59,7 +59,7 @@ Count Name                                      Group
 ```powershell
 Get-Dcom10016Report -Days 30 |
     Where-Object RemediationType -ne 'Suppress' |
-    Format-List DisplayName, Classification, Severity, Rationale, Remediation
+    Format-List
 ```
 
 *(Add `-CollapseUsers` on multi-user/RDS hosts to merge standard user accounts into one case per component.)*

@@ -28,6 +28,7 @@ New-Item -Path $stageDir -ItemType Directory | Out-Null
 try {
     Copy-Item -Path (Join-Path $PSScriptRoot 'src\PSDcomTriage.psd1') -Destination $stageDir
     Copy-Item -Path (Join-Path $PSScriptRoot 'src\PSDcomTriage.psm1') -Destination $stageDir
+    Copy-Item -Path (Join-Path $PSScriptRoot 'src\PSDcomTriage.Format.ps1xml') -Destination $stageDir
     Copy-Item -Path (Join-Path $PSScriptRoot 'README.md')             -Destination $stageDir
     Copy-Item -Path (Join-Path $PSScriptRoot 'LICENSE')               -Destination $stageDir
 

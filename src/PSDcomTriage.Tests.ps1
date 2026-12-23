@@ -308,4 +308,43 @@ Describe 'PSDcomTriage Pure Functions' {
             $xmlText | Should -Match "Data\[@Name='param4'\]='BadClass&amp;Name&lt;1&gt;'"
         }
     }
+
+    Context 'Default output views (PSDcomTriage.Format.ps1xml)' {
+        BeforeAll {
+            $case = [pscustomobject]@{
+                Severity        = 'Info'
+                Classification  = 'WindowsByDesign'
+                RemediationType = 'Suppress'
+                Count           = 3
+                Account         = 'SYSTEM'
+                DisplayName     = 'ImmersiveShell'
+                Rationale       = 'Windows component denied to a local principal.'
+                Remediation     = 'Suppress on param4, param5, param8.'
+                AclSource       = 'Ole\DefaultLaunchPermission'
+                ImageSigner     = 'CN=Microsoft Windows'
+            }
+            $case.PSObject.TypeNames.Insert(0, 'PSDcomTriage.Case')
+        }
+
+        It 'Shows only the summary columns in the default table view' {
+            $out = $case | Out-String
+            $out | Should -Match 'Classification'
+            $out | Should -Match 'ImmersiveShell'
+            $out | Should -Not -Match 'AclSource'
+            $out | Should -Not -Match 'Rationale'
+        }
+
+        It 'Adds the rationale and remediation in the default list view' {
+            $out = $case | Format-List | Out-String
+            $out | Should -Match '(?m)^Rationale\s+:'
+            $out | Should -Match '(?m)^Remediation\s+:'
+            $out | Should -Not -Match 'AclSource'
+        }
+
+        It 'Keeps every property available through Format-List *' {
+            $out = $case | Format-List * | Out-String
+            $out | Should -Match 'AclSource'
+            $out | Should -Match 'ImageSigner'
+        }
+    }
 }

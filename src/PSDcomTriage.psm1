@@ -783,6 +783,8 @@ function Add-CaseEnrichment {
     foreach ($k in $props.Keys) { $Case | Add-Member -NotePropertyName $k -NotePropertyValue $props[$k] -Force }
     $finding = Get-Dcom10016Classification -Case $Case
     foreach ($p in $finding.PSObject.Properties) { $Case | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force }
+    # Binds the case to the compact default views in PSDcomTriage.Format.ps1xml; all properties stay on the object.
+    $Case.PSObject.TypeNames.Insert(0, 'PSDcomTriage.Case')
     $Case
 }
 
@@ -932,7 +934,8 @@ function Get-Dcom10016Report {
         Merge ordinary user accounts (S-1-5-21, not ending in '$') into one case per component.
         AccountList and UserCount keep the members; the per-user hive check runs for every member.
     .OUTPUTS
-        PSCustomObject. Case objects sorted by severity and count, or $null when no cases are found.
+        PSDcomTriage.Case. Case objects sorted by severity and count, or $null when no cases are found.
+        The default table and list views show a summary; use Format-List * or Select-Object * for every property.
     .EXAMPLE
         Get-Dcom10016Report | Where-Object RemediationType -ne 'Suppress' | Format-List Classification, Severity, Rationale, Remediation
     .EXAMPLE
