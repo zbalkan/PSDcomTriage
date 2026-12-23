@@ -16,7 +16,7 @@ if (-not $ApiKey) {
     }
 }
 
-$testResult = Invoke-Pester -Path (Join-Path $PSScriptRoot 'src\PSDcomTriage.Tests.ps1') -PassThru
+$testResult = Invoke-Pester -Path (Join-Path $PSScriptRoot 'src') -PassThru
 if ($testResult.FailedCount -gt 0) {
     throw "Aborted publish: $($testResult.FailedCount) Pester test(s) failed."
 }

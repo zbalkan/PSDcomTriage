@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Default views for Get-Dcom10016Report case objects.
+  Default views for Get-Dcom10016Report case objects, repair plans and repair results.
   The table is the default output; Format-List shows the triage verdict with its reasoning.
   Every property stays on the object: use Format-List * or Select-Object * to see all of them.
 -->
@@ -107,6 +107,98 @@
           </ListEntry>
         </ListEntries>
       </ListControl>
+    </View>
+    <View>
+      <Name>PSDcomTriage.RepairPlan.Table</Name>
+      <ViewSelectedBy>
+        <TypeName>PSDcomTriage.RepairPlan</TypeName>
+      </ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader>
+            <Label>Status</Label><Width>14</Width>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>Classification</Label><Width>22</Width>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>RequestedRight</Label><Width>17</Width>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>RequesterAccount</Label><Width>24</Width>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>DisplayName</Label>
+          </TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+              <TableColumnItem>
+                <PropertyName>Status</PropertyName>
+              </TableColumnItem>
+              <TableColumnItem>
+                <PropertyName>Classification</PropertyName>
+              </TableColumnItem>
+              <TableColumnItem>
+                <PropertyName>RequestedRight</PropertyName>
+              </TableColumnItem>
+              <TableColumnItem>
+                <PropertyName>RequesterAccount</PropertyName>
+              </TableColumnItem>
+              <TableColumnItem>
+                <PropertyName>DisplayName</PropertyName>
+              </TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
+      <Name>PSDcomTriage.RepairResult.Table</Name>
+      <ViewSelectedBy>
+        <TypeName>PSDcomTriage.RepairResult</TypeName>
+      </ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader>
+            <Label>Status</Label><Width>14</Width>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>RequestedRight</Label><Width>17</Width>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>RequesterAccount</Label><Width>24</Width>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>DisplayName</Label><Width>30</Width>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>Message</Label>
+          </TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+              <TableColumnItem>
+                <PropertyName>Status</PropertyName>
+              </TableColumnItem>
+              <TableColumnItem>
+                <PropertyName>RequestedRight</PropertyName>
+              </TableColumnItem>
+              <TableColumnItem>
+                <PropertyName>RequesterAccount</PropertyName>
+              </TableColumnItem>
+              <TableColumnItem>
+                <PropertyName>DisplayName</PropertyName>
+              </TableColumnItem>
+              <TableColumnItem>
+                <PropertyName>Message</PropertyName>
+              </TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
     </View>
   </ViewDefinitions>
 </Configuration>

@@ -343,7 +343,7 @@ function Get-Dcom10016Classification {
     }
 
     if ($Case.ImageExists -and -not $Case.ImageIsMicrosoft) {
-        $grant = "Only after confirming a functional fault and that no vendor fix exists: 1) reg export `"$appIdKey`" before the change. 2) dcomcnfg > Component Services > Computers > My Computer > DCOM Config > '$($Case.AppIdName)' > Properties > Security > Launch and Activation Permissions > Customize > Edit. 3) Add $($Case.Account) and allow only $rightLabel. 4) Record the change; confirm no new 10016 for this case."
+        $grant = "Only after confirming a functional fault and that no vendor fix exists: 1) reg export `"$appIdKey`" before the change. 2) dcomcnfg > Component Services > Computers > My Computer > DCOM Config > '$($Case.AppIdName)' > Properties > Security > Launch and Activation Permissions > Customize > Edit. 3) Add $($Case.Account) and allow only $rightLabel. 4) Record the change; confirm no new 10016 for this case. To apply it with a backup and rollback instead, pipe this case to New-Dcom10016RepairPlan and then Repair-Dcom10016Permission."
         return & $result 'ThirdPartyDenied' 'Medium' `
             "Third-party server '$($Case.ImagePath)' (signer: $($Case.ImageSigner)) was denied $rightLabel." 'GrantRight' $grant
     }
@@ -960,7 +960,8 @@ function Get-Dcom10016Report {
           * Per-user CLSID registrations in the requester's loaded hive (COM hijack signal, T1546.015)
 
         The cmdlet is read-only. It never changes DCOM permissions or registry ownership; for the one
-        class where a permission change can be justified (ThirdPartyDenied) it prints the exact change.
+        class where a permission change can be justified (ThirdPartyDenied) it prints the exact change,
+        which New-Dcom10016RepairPlan and Repair-Dcom10016Permission can apply with a backup.
     .PARAMETER Days
         Look-back window in days. Default 30.
     .PARAMETER MaxEvents
@@ -1032,4 +1033,856 @@ function Get-Dcom10016Report {
     return ($cases | Sort-Object @{ e = { $rank[$_.Severity] } }, @{ e = 'Count'; Descending = $true })
 }
 
-Export-ModuleMember -Function 'Get-Dcom10016Report', 'New-Dcom10016Filter' -Alias 'New-Dcom10016SuppressionQuery'
+# --- Remediation: pure helpers (platform-independent, unit-testable) ---------------------------------
+
+$script:BackupSchemaVersion = 1
+
+# Event-level case properties a repair plan carries. Everything else on a case is re-derived from the
+# registry at planning and execution time, so a caller cannot make a case repairable by editing it.
+$script:CaseIdentityProperties = @(
+    'Clsid', 'AppId', 'Sid', 'Account', 'AccountRaw', 'SidList', 'AccountList', 'UserCount',
+    'Scope', 'Locality', 'LocalityRaw', 'Right', 'MessageRight', 'Address',
+    'ContainerName', 'ContainerNameRaw', 'ContainerNameSource', 'ContainerSid',
+    'Count', 'FirstSeen', 'LastSeen'
+)
+
+# Classifications that never lead to a permission change, with the reason given in the plan.
+$script:RepairExclusionReason = @{
+    RemoteActivation      = 'Remote activation requires a security investigation; repair grants local rights only.'
+    PerUserComOverride    = 'A per-user CLSID shadows the machine registration; investigate the registration instead.'
+    PerUserRegistration   = 'Per-user registrations belong to the vendor''s product; repair or update the product.'
+    UnquotedServerPath    = 'The fix is to quote the server path, not to change permissions.'
+    UnregisteredComponent = 'The component is not registered; repair or remove the calling software.'
+    LateralMovementClass  = 'The component is a documented lateral-movement vehicle; a security investigation is required.'
+    RegistrationIntegrity = 'The registration does not match a Microsoft-signed image; an integrity investigation is required.'
+    WindowsByDesign       = 'Windows components log this event by design (KB4022522); suppress it instead of changing permissions.'
+    Unclassified          = 'The evidence is insufficient for an automatic permission change.'
+}
+
+function Get-BytesHash {
+    <# SHA-256 of a registry value; 'ABSENT' marks a value that does not exist, so absence is part of the state. #>
+    param([AllowNull()][byte[]]$Bytes)
+    if ($null -eq $Bytes) { return 'ABSENT' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '') }
+    finally { $sha.Dispose() }
+}
+
+function Test-SidSyntax {
+    param([AllowNull()][AllowEmptyString()][string]$Sid)
+    if ($Sid -notmatch '^S-1-\d+(?:-\d+)+$') { return $false }
+    try { $null = [System.Security.Principal.SecurityIdentifier]::new($Sid); return $true }
+    catch { return $false }
+}
+
+function Format-ComAclText {
+    param([AllowNull()][byte[]]$Bytes)
+    if ($null -eq $Bytes) { return 'absent' }
+    try {
+        $aces = ConvertFrom-ComSecurityDescriptor $Bytes
+        return (@($aces) | ForEach-Object {
+                '{0} {1}: {2}' -f $(if ($_.Qualifier -eq 'AccessDenied') { 'DENY' } else { 'ALLOW' }), (Resolve-SidName $_.Sid), (Format-ComMask $_.Mask)
+            }) -join '; '
+    }
+    catch { return "undecodable: $($_.Exception.Message)" }
+}
+
+function New-RepairCaseSnapshot {
+    <# Copies the event-level identity of a case. Derived fields that decide eligibility (requester kind,
+       locality) are recomputed here rather than taken from the caller's object. #>
+    param([Parameter(Mandatory)][AllowNull()]$Case)
+    if ($null -eq $Case) { throw 'Input is null; pipe PSDcomTriage.Case objects from Get-Dcom10016Report.' }
+
+    $o = [ordered]@{}
+    foreach ($name in $script:CaseIdentityProperties) {
+        $o[$name] = if ($Case.PSObject.Properties[$name]) { $Case.$name } else { $null }
+    }
+    foreach ($name in 'Clsid', 'AppId', 'Right') {
+        if (-not $o[$name]) { throw "Input is not a PSDcomTriage case: property '$name' is missing or empty." }
+    }
+    $sids = @(@($o.SidList) + @($o.Sid) | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $sids.Count) { throw 'Input is not a PSDcomTriage case: it carries no requester SID.' }
+    $o.SidList = $sids
+    if (-not $o.Sid) { $o.Sid = $sids[0] }
+
+    $o.Clsid = ConvertTo-NormalizedGuid $o.Clsid
+    $o.AppId = ConvertTo-NormalizedGuid $o.AppId
+    $remoteAddress = @("$($o.Address)" -split ',\s*' | Where-Object { $_ -and $_ -notmatch '(?i)^localhost' }).Count -gt 0
+    if ($remoteAddress -or "$($o.LocalityRaw)" -match '(?i)remote') { $o.Locality = 'Remote' }
+    elseif ("$($o.LocalityRaw)" -match '(?i)local' -or "$($o.Address)" -match '(?i)^localhost') { $o.Locality = 'Local' }
+    elseif ($o.Locality -ne 'Remote') { $o.Locality = 'Unknown' }
+
+    foreach ($name in 'FirstSeen', 'LastSeen') {
+        if ($o[$name] -isnot [datetime]) {
+            $parsed = [datetime]::MinValue
+            $o[$name] = if ([datetime]::TryParse("$($o[$name])", [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$parsed)) { $parsed } else { [datetime]::UtcNow }
+        }
+    }
+    $o['RequesterKind'] = Get-RequesterKind -Sid $o.Sid -ContainerSid "$($o.ContainerSid)"
+    [pscustomobject]$o
+}
+
+function Get-RepairRequester {
+    <# Collapsed user cases expand to one requester per SID; repair never substitutes a broader group. #>
+    param([Parameter(Mandatory)]$Snapshot)
+    $sids = @($Snapshot.SidList)
+    foreach ($sid in $sids) {
+        $account = if ($sids.Count -eq 1 -and $Snapshot.Account) { $Snapshot.Account } else { Resolve-SidName -Sid $sid }
+        [pscustomobject]@{ Sid = $sid; Account = $account }
+    }
+}
+
+function Get-RepairEligibility {
+    <# Decides on the freshly re-assessed case, never on the caller's Classification. #>
+    param([Parameter(Mandatory)]$Case, [Parameter(Mandatory)][string]$Sid, [switch]$IncludeVendorReview)
+    $no = { param($Reason) [pscustomobject]@{ Eligible = $false; Status = 'Ineligible'; Reason = $Reason } }
+
+    $classification = [string]$Case.Classification
+    if ($classification -eq 'AlreadyRemediated') {
+        return [pscustomobject]@{ Eligible = $false; Status = 'AlreadyGranted'; Reason = 'The current ACL already grants the denied right to the requester.' }
+    }
+    if ($script:RepairExclusionReason.ContainsKey($classification)) { return & $no $script:RepairExclusionReason[$classification] }
+    if ($classification -eq 'MicrosoftProduct' -and -not $IncludeVendorReview) {
+        return & $no 'Microsoft product components need a vendor review; use -IncludeVendorReview only after confirming a functional fault.'
+    }
+    if ($classification -notin 'ThirdPartyDenied', 'MicrosoftProduct') { return & $no "Classification '$classification' is not eligible for repair." }
+
+    if ($Case.RegistrationType -ne 'ClassicCOM') { return & $no "Only classic COM registrations are supported (found '$($Case.RegistrationType)')." }
+    if (-not $Case.AppIdRegistered) { return & $no 'The AppID is not registered on this host.' }
+    if ($Case.Locality -ne 'Local') { return & $no "Only local permission denials can be repaired (locality '$($Case.Locality)')." }
+    if ($Case.Right -notin 'Launch', 'Activation', 'Access') { return & $no "The denied right could not be determined ('$($Case.Right)')." }
+    if ($Case.Scope -notin 'Application', 'Machine') { return & $no "The permission scope could not be determined ('$($Case.Scope)')." }
+    if (-not (Test-SidSyntax -Sid $Sid)) { return & $no "The requester SID '$Sid' is not valid." }
+    if ($Case.RequesterKind -eq 'AppContainer') {
+        return & $no 'AppContainer requesters need a package or capability SID grant, which repair does not support.'
+    }
+    [pscustomobject]@{ Eligible = $true; Status = 'Eligible'; Reason = $null }
+}
+
+function Add-ComAclGrant {
+    <# Adds one local COM right for one SID to a self-relative security descriptor. Owner, group, control
+       flags, SACL and every unrelated ACE are kept; nothing is removed or reordered. Statuses:
+       Changed, AlreadyGranted, Conflict (an explicit deny applies), Unsupported. #>
+    param(
+        [AllowNull()][byte[]]$Bytes,
+        [Parameter(Mandatory)][string]$Sid,
+        [Parameter(Mandatory)][int]$RequiredMask,
+        [string]$Account
+    )
+    $out = {
+        param($Status, $Detail, $NewBytes, $OldMask, $NewMask)
+        [pscustomobject]@{ Status = $Status; Detail = $Detail; Bytes = $NewBytes; OldMask = $OldMask; NewMask = $NewMask }
+    }
+    if (-not $Bytes) { return & $out 'Unsupported' 'No baseline security descriptor is available.' $null 0 0 }
+    if ($RequiredMask -notin $script:COM_EXECUTE_LOCAL, $script:COM_ACTIVATE_LOCAL) {
+        return & $out 'Unsupported' ('Only local launch, activation or access rights can be granted (mask 0x{0:X}).' -f $RequiredMask) $null 0 0
+    }
+    try {
+        $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new($Bytes, 0)
+        $sidObject = [System.Security.Principal.SecurityIdentifier]::new($Sid)
+    }
+    catch { return & $out 'Unsupported' "Malformed security descriptor or SID: $($_.Exception.Message)" $null 0 0 }
+
+    if ($null -eq $sd.DiscretionaryAcl) { return & $out 'AlreadyGranted' 'A NULL DACL already grants every right to everyone.' $null 0 0 }
+
+    $check = Test-ComAclGrant -Ace (ConvertFrom-ComSecurityDescriptor $Bytes) -RequesterSid $Sid -RequiredMask $RequiredMask -Account $Account
+    if ($check.Result -eq 'ExplicitDeny') {
+        return & $out 'Conflict' "An explicit deny for $((@($check.Via) | ForEach-Object { Resolve-SidName $_ }) -join ', ') applies; repair never removes deny entries." $null 0 0
+    }
+    if ($check.Result -eq 'GrantedToRequester') { return & $out 'AlreadyGranted' 'The requester already holds the right.' $null 0 0 }
+
+    $dacl = $sd.DiscretionaryAcl
+    $existing = $null
+    for ($i = 0; $i -lt $dacl.Count; $i++) {
+        $ace = $dacl[$i]
+        if ($ace -is [System.Security.AccessControl.CommonAce] -and
+            $ace.AceQualifier -eq [System.Security.AccessControl.AceQualifier]::AccessAllowed -and
+            -not $ace.IsInherited -and $ace.SecurityIdentifier -eq $sidObject) { $existing = $ace; break }
+    }
+
+    if ($existing) {
+        $old = [int]$existing.AccessMask
+        if (($old -band $script:COM_EXECUTE) -eq 0) {
+            # Adding COM_RIGHTS_EXECUTE would also activate whatever other bits this invalid ACE carries.
+            return & $out 'Unsupported' ('The requester''s existing ACE has no COM_RIGHTS_EXECUTE bit (0x{0:X}); it is left for manual review.' -f $old) $null $old $old
+        }
+        $new = $old -bor $script:COM_EXECUTE -bor $RequiredMask
+        $existing.AccessMask = $new
+        $detail = 'Extended the requester''s existing allow entry.'
+    }
+    else {
+        $old = 0
+        $new = $script:COM_EXECUTE -bor $RequiredMask
+        $ace = [System.Security.AccessControl.CommonAce]::new([System.Security.AccessControl.AceFlags]::None,
+            [System.Security.AccessControl.AceQualifier]::AccessAllowed, $new, $sidObject, $false, $null)
+        # Appended last: any deny entry, canonical or not, is still evaluated before it.
+        $dacl.InsertAce($dacl.Count, $ace)
+        $detail = 'Added an allow entry for the requester.'
+    }
+    $buffer = [byte[]]::new($sd.BinaryLength)
+    $sd.GetBinaryForm($buffer, 0)
+    & $out 'Changed' $detail $buffer $old $new
+}
+
+function Get-ConsolidatedDescriptor {
+    <# Applies every grant for one registry value to one in-memory descriptor, so a value is written once. #>
+    param([AllowNull()][byte[]]$Bytes, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Grant)
+    $current = $Bytes
+    $changed = $false
+    $items = [System.Collections.Generic.List[object]]::new()
+    $seen = @{}
+    foreach ($g in $Grant) {
+        $key = '{0}|{1}' -f $g.Sid, $g.Mask
+        if ($seen.ContainsKey($key)) { $items.Add([pscustomobject]@{ Grant = $g; Status = $seen[$key]; Detail = 'Duplicate of an earlier request for the same SID and right.' }); continue }
+        $r = Add-ComAclGrant -Bytes $current -Sid $g.Sid -RequiredMask $g.Mask -Account $g.Account
+        if ($r.Status -eq 'Changed') { $current = $r.Bytes; $changed = $true }
+        $seen[$key] = $r.Status
+        $items.Add([pscustomobject]@{ Grant = $g; Status = $r.Status; Detail = $r.Detail })
+    }
+    [pscustomobject]@{ Bytes = $current; Changed = $changed; Items = $items.ToArray() }
+}
+
+function New-RepairPlanRecord {
+    <# Builds one plan for one requester from a re-assessed case and the registry state passed in.
+       $Target: View, RegistryPath, ValueName, ValueExists, ValueKind, ValueBytes, Owner, Writable. #>
+    param(
+        [Parameter(Mandatory)]$Case,
+        [Parameter(Mandatory)]$Snapshot,
+        [Parameter(Mandatory)][string]$Sid,
+        [string]$Account,
+        [AllowNull()]$Target,
+        [AllowNull()][byte[]]$DefaultBytes,
+        [string]$DefaultName,
+        [AllowNull()][byte[]]$RestrictionBytes,
+        [string]$RestrictionName,
+        [string]$EvidenceProblem,
+        [switch]$IncludeVendorReview,
+        [string]$ComputerName = $env:COMPUTERNAME
+    )
+    $isAccess = $Case.Right -eq 'Access'
+    $valueName = if ($isAccess) { 'AccessPermission' } else { 'LaunchPermission' }
+    $mask = Get-RequiredComMask -Locality 'Local' -Right $Case.Right
+
+    $plan = [ordered]@{
+        PlanId                       = [guid]::NewGuid().ToString()
+        ComputerName                 = $ComputerName
+        CreatedAt                    = [datetime]::UtcNow
+        Status                       = 'Ineligible'
+        Eligible                     = $false
+        IneligibilityReason          = $null
+        Clsid                        = $Case.Clsid
+        AppId                        = $Case.AppId
+        DisplayName                  = $Case.DisplayName
+        Classification               = $Case.Classification
+        RegistryView                 = $null
+        RegistryPath                 = $null
+        ValueName                    = $valueName
+        ValueExists                  = $null
+        BaselineSource               = $null
+        RequesterSid                 = $Sid
+        RequesterAccount             = $Account
+        RequestedRight               = Get-DcomRightLabel -Locality $Case.Locality -Right $Case.Right
+        RequestedMask                = $mask
+        OriginalDescriptorHash       = $null
+        BaselineDescriptorHash       = $null
+        OriginalAcl                  = $null
+        ProposedChanges              = $null
+        RequiresRegistryAccessChange = $null
+        IncludeVendorReview          = [bool]$IncludeVendorReview
+        SourceCase                   = $Snapshot
+    }
+    $finish = { param($Status, $Reason) $plan.Status = $Status; $plan.Eligible = ($Status -eq 'Eligible'); $plan.IneligibilityReason = $Reason; $p = [pscustomobject]$plan; $p.PSObject.TypeNames.Insert(0, 'PSDcomTriage.RepairPlan'); $p }
+
+    $eligibility = Get-RepairEligibility -Case $Case -Sid $Sid -IncludeVendorReview:$IncludeVendorReview
+    if (-not $eligibility.Eligible) { return & $finish $eligibility.Status $eligibility.Reason }
+    if ($EvidenceProblem) { return & $finish 'Ineligible' $EvidenceProblem }
+    if ($null -eq $Target) { return & $finish 'Ineligible' "AppID $($Case.AppId) could not be resolved in either registry view." }
+
+    $plan.RegistryView = $Target.View
+    $plan.RegistryPath = $Target.RegistryPath
+    $plan.ValueExists = [bool]$Target.ValueExists
+    $plan.OriginalDescriptorHash = Get-BytesHash $(if ($Target.ValueExists) { $Target.ValueBytes } else { $null })
+    if ($Target.Writable -is [bool]) { $plan.RequiresRegistryAccessChange = -not $Target.Writable }
+
+    if ($Target.ValueExists -and $Target.ValueKind -ne 'Binary') {
+        return & $finish 'Ineligible' "AppID\$valueName has registry type '$($Target.ValueKind)', not REG_BINARY."
+    }
+    if ($Target.ValueExists) {
+        $baseline = $Target.ValueBytes
+        $plan.BaselineSource = "AppID\$valueName"
+    }
+    else {
+        if (-not $DefaultBytes) {
+            return & $finish 'Ineligible' "AppID\$valueName is absent and $DefaultName is not set; the built-in default cannot be reproduced as a descriptor."
+        }
+        $baseline = $DefaultBytes
+        $plan.BaselineSource = $DefaultName
+    }
+    $plan.BaselineDescriptorHash = Get-BytesHash $baseline
+    $plan.OriginalAcl = Format-ComAclText $baseline
+
+    if ($RestrictionBytes) {
+        try { $restrictionAce = ConvertFrom-ComSecurityDescriptor $RestrictionBytes }
+        catch { return & $finish 'Ineligible' "$RestrictionName is undecodable: $($_.Exception.Message)" }
+        $limit = Test-ComAclGrant -Ace $restrictionAce -RequesterSid $Sid -RequiredMask $mask -Account $Account
+        if ($limit.Result -notin 'GrantedToRequester', 'GrantedViaPresumedGroup') {
+            return & $finish 'Ineligible' "The machine-wide $RestrictionName does not allow $($plan.RequestedRight) for this requester ($($limit.Result)); repair never changes machine-wide restrictions."
+        }
+    }
+
+    $grant = Add-ComAclGrant -Bytes $baseline -Sid $Sid -RequiredMask $mask -Account $Account
+    switch ($grant.Status) {
+        'AlreadyGranted' {
+            if ($Target.ValueExists) { return & $finish 'AlreadyGranted' $grant.Detail }
+            # The default grants the right, so the denial came from a descriptor that no longer exists.
+            return & $finish 'AlreadyGranted' "$($grant.Detail) The machine default now applies and grants it."
+        }
+        'Conflict' { return & $finish 'Ineligible' $grant.Detail }
+        'Unsupported' { return & $finish 'Ineligible' $grant.Detail }
+    }
+    $verb = if ($grant.OldMask) { 'Extend' } else { 'Add' }
+    $change = '{0} ALLOW {1}: {2}' -f $verb, $Account, (Format-ComMask $grant.NewMask)
+    if (-not $Target.ValueExists) { $change = "Create AppID\$valueName from $DefaultName; $change" }
+    $plan.ProposedChanges = $change
+    & $finish 'Eligible' $null
+}
+
+function Test-RepairBackupRecord {
+    <# Validates a rollback record before any restore writes it back. The path check keeps a crafted
+       backup from writing anywhere but an AppID permission value. #>
+    param([Parameter(Mandatory)]$Record, [string]$ComputerName = $env:COMPUTERNAME)
+    $get = { param($n) if ($Record.PSObject.Properties[$n]) { $Record.$n } else { $null } }
+    $problems = [System.Collections.Generic.List[string]]::new()
+
+    if ((& $get 'SchemaVersion') -ne $script:BackupSchemaVersion) { $problems.Add("Unsupported backup schema version '$(& $get 'SchemaVersion')'.") }
+    if ((& $get 'ComputerName') -ne $ComputerName) { $problems.Add("The backup belongs to host '$(& $get 'ComputerName')', not '$ComputerName'.") }
+    if ("$(& $get 'RegistryPath')" -notmatch '^SOFTWARE\\Classes\\AppID\\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$') {
+        $problems.Add("Registry path '$(& $get 'RegistryPath')' is not an AppID key.")
+    }
+    if ((& $get 'ValueName') -notin 'LaunchPermission', 'AccessPermission') { $problems.Add("Value '$(& $get 'ValueName')' is not a COM permission value.") }
+    if ((& $get 'RegistryView') -notin 'Registry64', 'Registry32', 'Default') { $problems.Add("Registry view '$(& $get 'RegistryView')' is not valid.") }
+
+    $original = $null
+    if ((& $get 'OriginalValueExists') -eq $true) {
+        try { $original = [Convert]::FromBase64String([string](& $get 'OriginalValue')) }
+        catch { $problems.Add('The original value is not valid Base64.') }
+        if ($original -and (Get-BytesHash $original) -ne (& $get 'OriginalValueHash')) { $problems.Add('The original value does not match its recorded hash.') }
+    }
+    elseif ((& $get 'OriginalValueExists') -eq $false) {
+        if ((& $get 'OriginalValueHash') -ne 'ABSENT') { $problems.Add('The backup records an absent value but carries a value hash.') }
+    }
+    else { $problems.Add('The backup does not record whether the original value existed.') }
+    if (-not (& $get 'AppliedValueHash')) { $problems.Add('The backup has no applied-value hash, so intervening changes cannot be detected.') }
+
+    [pscustomobject]@{ Valid = ($problems.Count -eq 0); Problems = $problems.ToArray(); OriginalBytes = $original }
+}
+
+# --- Remediation: Windows registry, evidence and backup layer ----------------------------------------
+
+function Assert-WindowsHost {
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        throw 'This cmdlet requires Windows: it reads the event log and the registry.'
+    }
+}
+
+function Test-IsElevated {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    ([System.Security.Principal.WindowsPrincipal]$identity).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Test-AccessDeniedError {
+    <# Registry calls surface as MethodInvocationException, so the access-denied cause sits in the inner chain. #>
+    param([Parameter(Mandatory)]$ErrorRecord)
+    $e = $ErrorRecord.Exception
+    while ($e) {
+        if ($e -is [System.UnauthorizedAccessException] -or $e -is [System.Security.SecurityException]) { return $true }
+        $e = $e.InnerException
+    }
+    return $false
+}
+
+function Get-OleRestriction {
+    $key = Open-HklmKey 'SOFTWARE\Microsoft\Ole' ([Microsoft.Win32.RegistryView]::Registry64)
+    $result = @{ MachineLaunchRestriction = $null; MachineAccessRestriction = $null }
+    if ($key) {
+        try {
+            $result.MachineLaunchRestriction = [byte[]]$key.GetValue('MachineLaunchRestriction')
+            $result.MachineAccessRestriction = [byte[]]$key.GetValue('MachineAccessRestriction')
+        }
+        finally { $key.Dispose() }
+    }
+    $result
+}
+
+function Get-RegistryKeySecurity {
+    param([Microsoft.Win32.RegistryKey]$Key)
+    try {
+        $sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Group -bor [System.Security.AccessControl.AccessControlSections]::Access
+        return $Key.GetAccessControl($sections).GetSecurityDescriptorSddlForm($sections)
+    }
+    catch { return $null }
+}
+
+function Get-AppIdTarget {
+    <# Reads the AppID permission value that repair would change. Writable is $null when not elevated,
+       because a failed write check would then say nothing about the key itself. #>
+    param([Parameter(Mandatory)][string]$AppId, [Parameter(Mandatory)][string]$ValueName, [switch]$TestWrite)
+    if ($AppId -notmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$') { return $null }
+    $path = "SOFTWARE\Classes\AppID\$AppId"
+    foreach ($view in [Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32) {
+        $key = Open-HklmKey $path $view
+        if (-not $key) { continue }
+        try {
+            $exists = @($key.GetValueNames()) -contains $ValueName
+            $kind = if ($exists) { [string]$key.GetValueKind($ValueName) } else { $null }
+            $bytes = if ($exists -and $kind -eq 'Binary') { [byte[]]$key.GetValue($ValueName) } else { $null }
+            $owner = Get-KeyOwner $key
+            $security = Get-RegistryKeySecurity $key
+        }
+        finally { $key.Dispose() }
+
+        $writable = $null
+        if ($TestWrite) {
+            $writable = $false
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            try {
+                # Opening for write changes nothing; it only asks the key's DACL whether a write would be allowed.
+                $rights = [System.Security.AccessControl.RegistryRights]::QueryValues -bor [System.Security.AccessControl.RegistryRights]::SetValue
+                $w = $base.OpenSubKey($path, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $rights)
+                if ($w) { $writable = $true; $w.Dispose() }
+            }
+            catch { $writable = $false }
+            finally { $base.Dispose() }
+        }
+        return [pscustomobject]@{
+            View = [string]$view; RegistryPath = $path; ValueName = $ValueName
+            ValueExists = $exists; ValueKind = $kind; ValueBytes = $bytes
+            Owner = $owner; Security = $security; Writable = $writable
+        }
+    }
+    return $null
+}
+
+function Find-Dcom10016Evidence {
+    <# Confirms that the System log still holds a local 10016 event for this CLSID, AppID, SID and right,
+       so the plan rests on what Windows logged rather than on the caller's object. #>
+    param([Parameter(Mandatory)]$Snapshot, [Parameter(Mandatory)][string]$Sid, [int]$MaxEvents = 2000)
+    $safeSid = ConvertTo-SafeXPathValue $Sid
+    $xpath = "*[System[Provider[@Name='Microsoft-Windows-DistributedCOM'] and (EventID=10016)]] and *[EventData[Data[@Name='param8']='$safeSid']]"
+    $events = @()
+    try { $events = @(Get-WinEvent -LogName System -FilterXPath $xpath -MaxEvents $MaxEvents -ErrorAction Stop) }
+    catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { return "The System log could not be read: $($_.Exception.Message)" }
+    }
+    $matched = foreach ($e in $events) {
+        $p = try { ConvertFrom-Dcom10016Xml -Xml $e.ToXml() } catch { $null }
+        if ($p -and $p.Clsid -eq $Snapshot.Clsid -and $p.AppId -eq $Snapshot.AppId -and $p.Right -eq $Snapshot.Right) { $p }
+    }
+    $matched = @($matched)
+    if (-not $matched.Count) { return "No 10016 event for this CLSID, AppID, SID and right remains in the System log; re-run Get-Dcom10016Report." }
+    $remote = @($matched | Where-Object { $_.Locality -eq 'Remote' -or ($_.Address -and $_.Address -notmatch '(?i)^localhost') })
+    if ($remote.Count) { return "The System log holds a non-local 10016 event for this requester and component (address '$($remote[0].Address)'); repair grants local rights only." }
+    return $null
+}
+
+function Get-RepairPlanForCase {
+    param(
+        [Parameter(Mandatory)]$InputCase,
+        [Parameter(Mandatory)]$OleDefault,
+        [Parameter(Mandatory)]$OleRestriction,
+        [bool]$Elevated,
+        [switch]$IncludeVendorReview
+    )
+    $snapshot = New-RepairCaseSnapshot -Case $InputCase
+    # Re-assess from the registry; the copy keeps Add-CaseEnrichment from writing onto the snapshot.
+    $copy = [ordered]@{}
+    foreach ($p in $snapshot.PSObject.Properties) { $copy[$p.Name] = $p.Value }
+    $fresh = Add-CaseEnrichment -Case ([pscustomobject]$copy) -OleDefault $OleDefault
+
+    $isAccess = $fresh.Right -eq 'Access'
+    $valueName = if ($isAccess) { 'AccessPermission' } else { 'LaunchPermission' }
+    $defaultName = if ($isAccess) { 'Ole\DefaultAccessPermission' } else { 'Ole\DefaultLaunchPermission' }
+    $defaultBytes = if ($isAccess) { $OleDefault.DefaultAccessPermission } else { $OleDefault.DefaultLaunchPermission }
+    $restrictionName = if ($isAccess) { 'MachineAccessRestriction' } else { 'MachineLaunchRestriction' }
+    $restrictionBytes = $OleRestriction[$restrictionName]
+
+    $appId = $snapshot.AppId
+    if ($appId -notmatch '^\{[0-9A-F-]{36}\}$') {
+        $reg = Get-ComRegistration -Clsid $snapshot.Clsid -AppId $snapshot.AppId
+        $appId = $reg.ClsidAppId
+    }
+    $target = if ($appId) { Get-AppIdTarget -AppId $appId -ValueName $valueName -TestWrite:$Elevated } else { $null }
+
+    foreach ($requester in Get-RepairRequester -Snapshot $snapshot) {
+        $evidence = $null
+        if ($fresh.Classification -in 'ThirdPartyDenied', 'MicrosoftProduct') {
+            $evidence = Find-Dcom10016Evidence -Snapshot $snapshot -Sid $requester.Sid
+        }
+        $plan = New-RepairPlanRecord -Case $fresh -Snapshot $snapshot -Sid $requester.Sid -Account $requester.Account `
+            -Target $target -DefaultBytes $defaultBytes -DefaultName $defaultName `
+            -RestrictionBytes $restrictionBytes -RestrictionName $restrictionName `
+            -EvidenceProblem $evidence -IncludeVendorReview:$IncludeVendorReview
+        if ($appId -and $plan.AppId -ne $appId) { $plan.AppId = $appId }
+        $plan
+    }
+}
+
+function Write-RepairBackup {
+    <# Persists the rollback record and reads it back; the caller writes nothing to the registry unless this succeeds. #>
+    param([Parameter(Mandatory)]$Record, [Parameter(Mandatory)][string]$Directory)
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
+        $null = New-Item -Path $Directory -ItemType Directory -Force
+        # Only administrators and SYSTEM may read or plant rollback records: restore writes their content back to HKLM.
+        $acl = Get-Acl -LiteralPath $Directory
+        $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', [System.Security.AccessControl.AccessControlSections]::Access)
+        Set-Acl -LiteralPath $Directory -AclObject $acl
+    }
+    $name = '{0}_{1}_{2}_{3}.json' -f ([datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ')), ($Record.AppId -replace '[{}]', ''), $Record.ValueName, $Record.BackupId.Substring(0, 8)
+    $path = Join-Path -Path $Directory -ChildPath $name
+    $json = $Record | ConvertTo-Json -Depth 5
+    [IO.File]::WriteAllText($path, $json, [Text.UTF8Encoding]::new($false))
+
+    $check = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $validation = Test-RepairBackupRecord -Record $check -ComputerName $Record.ComputerName
+    if (-not $validation.Valid) { throw "The backup at '$path' failed validation after writing: $($validation.Problems -join ' ')" }
+    return $path
+}
+
+function Set-AppIdPermissionValue {
+    <# Writes or deletes one AppID permission value and returns the value read back. Throws on access denial. #>
+    param(
+        [Parameter(Mandatory)][string]$View,
+        [Parameter(Mandatory)][string]$RegistryPath,
+        [Parameter(Mandatory)][string]$ValueName,
+        [AllowNull()][byte[]]$Bytes
+    )
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]$View)
+    try {
+        $rights = [System.Security.AccessControl.RegistryRights]::QueryValues -bor [System.Security.AccessControl.RegistryRights]::SetValue
+        $key = $base.OpenSubKey($RegistryPath, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $rights)
+        if (-not $key) { throw "Registry key HKLM\$RegistryPath ($View) no longer exists." }
+        try {
+            if ($null -eq $Bytes) { $key.DeleteValue($ValueName, $false) }
+            else { $key.SetValue($ValueName, $Bytes, [Microsoft.Win32.RegistryValueKind]::Binary) }
+            if (@($key.GetValueNames()) -contains $ValueName) { return , [byte[]]$key.GetValue($ValueName) }
+            return $null
+        }
+        finally { $key.Dispose() }
+    }
+    finally { $base.Dispose() }
+}
+
+function New-RepairResult {
+    param($Plan, [string]$Status, [string]$Message, [string]$BackupId, [string]$BackupPath, [string]$ResultHash, [string]$ResultAcl, [AllowNull()]$SecurityUnchanged, [datetime]$StartedAt)
+    $r = [pscustomobject][ordered]@{
+        Status                    = $Status
+        Message                   = $Message
+        DisplayName               = $Plan.DisplayName
+        RequesterAccount          = $Plan.RequesterAccount
+        RequesterSid              = $Plan.RequesterSid
+        RequestedRight            = $Plan.RequestedRight
+        Classification            = $Plan.Classification
+        ComputerName              = $Plan.ComputerName
+        Clsid                     = $Plan.Clsid
+        AppId                     = $Plan.AppId
+        RegistryView              = $Plan.RegistryView
+        RegistryPath              = $Plan.RegistryPath
+        ValueName                 = $Plan.ValueName
+        OriginalDescriptorHash    = $Plan.OriginalDescriptorHash
+        ResultDescriptorHash      = $ResultHash
+        OriginalAcl               = $Plan.OriginalAcl
+        ResultAcl                 = $ResultAcl
+        ProposedChanges           = $Plan.ProposedChanges
+        RegistrySecurityUnchanged = $SecurityUnchanged
+        FunctionalVerification    = if ($Status -eq 'Applied') { 'Pending: exercise the application workflow and confirm no new 10016 event for this case.' } else { $null }
+        PlanId                    = $Plan.PlanId
+        BackupId                  = $BackupId
+        BackupPath                = $BackupPath
+        StartedAt                 = $StartedAt
+        CompletedAt               = [datetime]::UtcNow
+    }
+    $r.PSObject.TypeNames.Insert(0, 'PSDcomTriage.RepairResult')
+    $r
+}
+
+# --- Remediation: public cmdlets ---------------------------------------------------------------------
+
+function New-Dcom10016RepairPlan {
+    <#
+    .SYNOPSIS
+        Plans the minimal application-specific DCOM permission change for eligible 10016 cases. Changes nothing.
+    .DESCRIPTION
+        Re-assesses each piped case against the current registry, ignoring the Classification and other
+        derived values on the input object, and confirms that the System log still holds a matching local
+        10016 event. A plan is eligible only for ThirdPartyDenied cases, and for MicrosoftProduct cases with
+        -IncludeVendorReview. WindowsByDesign cases are always refused: Microsoft documents them as by design
+        (KB4022522), so the right action is suppression with New-Dcom10016Filter.
+
+        Each requester of a collapsed case gets its own plan. Plans target the AppID LaunchPermission
+        (Launch and Activation) or AccessPermission value only; machine-wide defaults and restrictions are
+        read but never changed. When the AppID has no value of its own, the plan creates one from the
+        machine default plus the single grant.
+    .PARAMETER InputObject
+        PSDcomTriage.Case objects from Get-Dcom10016Report.
+    .PARAMETER IncludeVendorReview
+        Allows MicrosoftProduct cases to be planned. Use it only after confirming a functional fault.
+    .OUTPUTS
+        PSDcomTriage.RepairPlan with Status Eligible, Ineligible (with IneligibilityReason) or AlreadyGranted.
+    .EXAMPLE
+        Get-Dcom10016Report | New-Dcom10016RepairPlan | Where-Object Eligible
+    #>
+    [CmdletBinding()]
+    [OutputType('PSDcomTriage.RepairPlan')]
+    param(
+        [Parameter(Mandatory, ValueFromPipeline)][AllowNull()][object[]]$InputObject,
+        [switch]$IncludeVendorReview
+    )
+    begin {
+        Assert-WindowsHost
+        $elevated = Test-IsElevated
+        if (-not $elevated) { Write-Warning 'Not elevated: write access to the AppID keys cannot be checked, and repair will require elevation.' }
+        $script:TrustCache = @{}
+        $script:ContainerCache = @{}
+        $ole = Get-OleDefault
+        $restriction = Get-OleRestriction
+    }
+    process {
+        foreach ($item in $InputObject) {
+            try { Get-RepairPlanForCase -InputCase $item -OleDefault $ole -OleRestriction $restriction -Elevated $elevated -IncludeVendorReview:$IncludeVendorReview }
+            catch { Write-Error -ErrorRecord $_ -ErrorAction Continue }
+        }
+    }
+}
+
+function Repair-Dcom10016Permission {
+    <#
+    .SYNOPSIS
+        Grants an eligible requester the denied local DCOM right on the AppID, with backup, verification and rollback.
+    .DESCRIPTION
+        Accepts plans from New-Dcom10016RepairPlan or cases from Get-Dcom10016Report. Every plan is
+        re-planned from its source case immediately before execution; a plan from another host, or one
+        whose descriptor changed since planning, ends as Conflict. Grants for the same AppID value are
+        combined into one write. Before each write the original value is saved as a rollback record;
+        after it the value is read back and checked, and a failed check restores the original.
+
+        Only the AppID LaunchPermission/AccessPermission value changes. Registry ownership and key
+        security, machine-wide defaults and restrictions, explicit deny entries and event logs are never
+        touched. A status of Applied means the configuration changed as planned; whether the application
+        fault is resolved still needs a functional test.
+    .PARAMETER InputObject
+        PSDcomTriage.RepairPlan or PSDcomTriage.Case objects.
+    .PARAMETER BackupPath
+        Directory for rollback records. Default: $env:ProgramData\PSDcomTriage\Backups. A new directory is
+        created readable only by Administrators and SYSTEM.
+    .PARAMETER IncludeVendorReview
+        Applies when cases, not plans, are piped in; see New-Dcom10016RepairPlan.
+    .PARAMETER PassThru
+        Returns a PSDcomTriage.RepairResult for every plan processed.
+    .EXAMPLE
+        Get-Dcom10016Report | New-Dcom10016RepairPlan | Where-Object Eligible | Repair-Dcom10016Permission -WhatIf
+    .EXAMPLE
+        $plans | Repair-Dcom10016Permission -PassThru
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    [OutputType('PSDcomTriage.RepairResult')]
+    param(
+        [Parameter(Mandatory, ValueFromPipeline)][AllowNull()][object[]]$InputObject,
+        [string]$BackupPath = (Join-Path -Path $env:ProgramData -ChildPath 'PSDcomTriage\Backups'),
+        [switch]$IncludeVendorReview,
+        [switch]$PassThru
+    )
+    begin {
+        Assert-WindowsHost
+        $elevated = Test-IsElevated
+        if (-not $elevated -and -not $WhatIfPreference) { throw 'Repair-Dcom10016Permission must run elevated (Run as administrator).' }
+        $script:TrustCache = @{}
+        $script:ContainerCache = @{}
+        $ole = Get-OleDefault
+        $restriction = Get-OleRestriction
+        $received = [System.Collections.Generic.List[object]]::new()
+        $emit = { param($Result) Write-Verbose "$($Result.Status): $($Result.DisplayName) / $($Result.RequesterAccount) $($Result.RequestedRight). $($Result.Message)"; if ($PassThru) { $Result }; if ($Result.Status -in 'Conflict', 'AccessDenied', 'BackupFailed', 'RolledBack', 'RollbackFailed') { Write-Warning "$($Result.Status): $($Result.DisplayName) / $($Result.RequesterAccount): $($Result.Message)" } }
+    }
+    process { foreach ($item in $InputObject) { if ($null -ne $item) { $received.Add($item) } } }
+    end {
+        $started = [datetime]::UtcNow
+        $ready = [System.Collections.Generic.List[object]]::new()
+
+        foreach ($item in $received) {
+            $isPlan = $item.PSObject.Properties['PlanId'] -and $item.PSObject.Properties['SourceCase']
+            try {
+                if (-not $isPlan) {
+                    foreach ($p in Get-RepairPlanForCase -InputCase $item -OleDefault $ole -OleRestriction $restriction -Elevated $elevated -IncludeVendorReview:$IncludeVendorReview) {
+                        if ($p.Eligible) { $ready.Add($p) } else { & $emit (New-RepairResult -Plan $p -Status $p.Status -Message $p.IneligibilityReason -StartedAt $started) }
+                    }
+                    continue
+                }
+                if ($item.ComputerName -ne $env:COMPUTERNAME) {
+                    & $emit (New-RepairResult -Plan $item -Status 'Conflict' -Message "The plan was generated on '$($item.ComputerName)'; generate a new plan on this host." -StartedAt $started)
+                    continue
+                }
+                # Re-plan from the source case: eligibility, evidence and descriptor state are checked again now.
+                $fresh = @(Get-RepairPlanForCase -InputCase $item.SourceCase -OleDefault $ole -OleRestriction $restriction -Elevated $elevated -IncludeVendorReview:([bool]$item.IncludeVendorReview) |
+                        Where-Object { $_.RequesterSid -eq $item.RequesterSid -and $_.ValueName -eq $item.ValueName })
+                if (-not $fresh.Count) {
+                    & $emit (New-RepairResult -Plan $item -Status 'Ineligible' -Message 'The source case no longer produces a plan for this requester.' -StartedAt $started)
+                    continue
+                }
+                $now = $fresh[0]
+                $now.PlanId = $item.PlanId
+                if (-not $now.Eligible) { & $emit (New-RepairResult -Plan $now -Status $now.Status -Message $now.IneligibilityReason -StartedAt $started); continue }
+                if ($now.OriginalDescriptorHash -ne $item.OriginalDescriptorHash -or $now.RegistryPath -ne $item.RegistryPath -or $now.RegistryView -ne $item.RegistryView) {
+                    & $emit (New-RepairResult -Plan $now -Status 'Conflict' -Message 'The permission value changed after the plan was generated; generate a new plan.' -StartedAt $started)
+                    continue
+                }
+                $ready.Add($now)
+            }
+            catch { Write-Error -ErrorRecord $_ -ErrorAction Continue }
+        }
+
+        # One transaction per registry value; separate AppIDs succeed or fail independently.
+        foreach ($group in ($ready | Group-Object -Property { '{0}|{1}|{2}' -f $_.RegistryView, $_.RegistryPath, $_.ValueName })) {
+            $plans = @($group.Group)
+            $first = $plans[0]
+            $txStart = [datetime]::UtcNow
+            $finishAll = { param($Status, $Message, $BackupId, $BackupPath, $Hash, $Acl, $Same) foreach ($p in $plans) { & $emit (New-RepairResult -Plan $p -Status $Status -Message $Message -BackupId $BackupId -BackupPath $BackupPath -ResultHash $Hash -ResultAcl $Acl -SecurityUnchanged $Same -StartedAt $txStart) } }
+
+            $target = Get-AppIdTarget -AppId $first.AppId -ValueName $first.ValueName
+            if (-not $target -or $target.View -ne $first.RegistryView) { & $finishAll 'Conflict' 'The AppID key moved or disappeared after planning.'; continue }
+            $currentBytes = if ($target.ValueExists) { $target.ValueBytes } else { $null }
+            if ((Get-BytesHash $currentBytes) -ne $first.OriginalDescriptorHash) { & $finishAll 'Conflict' 'The permission value changed after planning.'; continue }
+
+            $baseline = if ($target.ValueExists) { $currentBytes } elseif ($first.ValueName -eq 'AccessPermission') { $ole.DefaultAccessPermission } else { $ole.DefaultLaunchPermission }
+            if ((Get-BytesHash $baseline) -ne $first.BaselineDescriptorHash) { & $finishAll 'Conflict' 'The machine default used as the baseline changed after planning.'; continue }
+
+            $grants = @($plans | ForEach-Object { [pscustomobject]@{ Sid = $_.RequesterSid; Mask = $_.RequestedMask; Account = $_.RequesterAccount } })
+            $merged = Get-ConsolidatedDescriptor -Bytes $baseline -Grant $grants
+            $blocked = @($merged.Items | Where-Object { $_.Status -in 'Conflict', 'Unsupported' })
+            if ($blocked.Count) { & $finishAll 'Conflict' "The descriptor no longer accepts the planned grant: $($blocked[0].Detail)"; continue }
+            if (-not $merged.Changed) { & $finishAll 'AlreadyGranted' 'The requested grants already exist; nothing was written.'; continue }
+
+            $who = ($plans | ForEach-Object { "$($_.RequesterAccount) ($($_.RequestedRight))" }) -join ', '
+            $targetText = "HKLM\$($first.RegistryPath)\$($first.ValueName) [$($first.RegistryView)] - $($first.DisplayName)"
+            $action = if ($target.ValueExists) { "Grant $who" } else { "Create from $($first.BaselineSource) and grant $who" }
+            if (-not $PSCmdlet.ShouldProcess($targetText, $action)) {
+                & $finishAll $(if ($WhatIfPreference) { 'Planned' } else { 'Declined' }) $(if ($WhatIfPreference) { 'WhatIf: no change was made.' } else { 'The administrator declined the change.' })
+                continue
+            }
+
+            $record = [ordered]@{
+                BackupId                 = [guid]::NewGuid().ToString()
+                SchemaVersion            = $script:BackupSchemaVersion
+                ComputerName             = $env:COMPUTERNAME
+                CreatedAt                = [datetime]::UtcNow.ToString('o')
+                AppId                    = $first.AppId
+                RegistryPath             = $first.RegistryPath
+                RegistryView             = $first.RegistryView
+                ValueName                = $first.ValueName
+                OriginalValueExists      = [bool]$target.ValueExists
+                OriginalValueType        = $target.ValueKind
+                OriginalValue            = if ($target.ValueExists) { [Convert]::ToBase64String($currentBytes) } else { $null }
+                OriginalValueHash        = Get-BytesHash $currentBytes
+                OriginalRegistryOwner    = $target.Owner
+                OriginalRegistrySecurity = $target.Security
+                AppliedValueHash         = Get-BytesHash $merged.Bytes
+                PlanId                   = @($plans | ForEach-Object { $_.PlanId })
+                ModuleVersion            = "$($ExecutionContext.SessionState.Module.Version)"
+            }
+            try { $backupFile = Write-RepairBackup -Record ([pscustomobject]$record) -Directory $BackupPath }
+            catch { & $finishAll 'BackupFailed' "No change was made: $($_.Exception.Message)"; continue }
+
+            try { $readBack = Set-AppIdPermissionValue -View $first.RegistryView -RegistryPath $first.RegistryPath -ValueName $first.ValueName -Bytes $merged.Bytes }
+            catch {
+                if (Test-AccessDeniedError $_) {
+                    & $finishAll 'AccessDenied' "The key's permissions do not allow this write; ownership was not changed. ($($_.Exception.Message))" $record.BackupId $backupFile
+                    continue
+                }
+                $restored = $false
+                try { $back = Set-AppIdPermissionValue -View $first.RegistryView -RegistryPath $first.RegistryPath -ValueName $first.ValueName -Bytes $currentBytes; $restored = (Get-BytesHash $back) -eq $record.OriginalValueHash } catch { $restored = $false }
+                & $finishAll $(if ($restored) { 'RolledBack' } else { 'RollbackFailed' }) "The write failed: $($_.Exception.Message)" $record.BackupId $backupFile
+                continue
+            }
+
+            $after = Get-AppIdTarget -AppId $first.AppId -ValueName $first.ValueName
+            $sameSecurity = $after -and $after.Security -eq $target.Security -and $after.Owner -eq $target.Owner
+            $verified = (Get-BytesHash $readBack) -eq $record.AppliedValueHash
+            if ($verified) {
+                $aces = ConvertFrom-ComSecurityDescriptor $readBack
+                foreach ($g in $grants) {
+                    if ((Test-ComAclGrant -Ace $aces -RequesterSid $g.Sid -RequiredMask $g.Mask -Account $g.Account).Result -ne 'GrantedToRequester') { $verified = $false }
+                }
+            }
+            if ($verified) {
+                & $finishAll 'Applied' 'Descriptor written and verified by read-back; unrelated entries were preserved.' $record.BackupId $backupFile $record.AppliedValueHash (Format-ComAclText $readBack) $sameSecurity
+                continue
+            }
+            $restored = $false
+            try { $back = Set-AppIdPermissionValue -View $first.RegistryView -RegistryPath $first.RegistryPath -ValueName $first.ValueName -Bytes $currentBytes; $restored = (Get-BytesHash $back) -eq $record.OriginalValueHash } catch { $restored = $false }
+            & $finishAll $(if ($restored) { 'RolledBack' } else { 'RollbackFailed' }) 'Read-back verification failed, so the original value was restored.' $record.BackupId $backupFile (Get-BytesHash $readBack) (Format-ComAclText $readBack) $sameSecurity
+        }
+    }
+}
+
+function Restore-Dcom10016Permission {
+    <#
+    .SYNOPSIS
+        Restores an AppID permission value from a rollback record written by Repair-Dcom10016Permission.
+    .DESCRIPTION
+        Validates the record (schema, host, AppID path, value hash), then compares the current value with the
+        value repair applied. A different current value means someone changed it since, and the restore ends
+        as Conflict instead of overwriting the newer configuration. A value that repair created is deleted;
+        a value that existed is written back byte for byte.
+    .PARAMETER BackupPath
+        One or more rollback record files. Accepts the BackupPath property of repair results from the pipeline.
+    .EXAMPLE
+        Restore-Dcom10016Permission -BackupPath $file -Confirm
+    .EXAMPLE
+        $results | Where-Object Status -eq 'Applied' | Restore-Dcom10016Permission
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    [OutputType('PSDcomTriage.RepairResult')]
+    param([Parameter(Mandatory, ValueFromPipelineByPropertyName)][string[]]$BackupPath)
+    begin {
+        Assert-WindowsHost
+        if (-not (Test-IsElevated) -and -not $WhatIfPreference) { throw 'Restore-Dcom10016Permission must run elevated (Run as administrator).' }
+        $paths = [System.Collections.Generic.List[string]]::new()
+    }
+    process { foreach ($p in $BackupPath) { if ($p -and -not $paths.Contains($p)) { $paths.Add($p) } } }
+    end {
+        foreach ($file in $paths) {
+            $started = [datetime]::UtcNow
+            try { $record = Get-Content -LiteralPath $file -Raw -ErrorAction Stop | ConvertFrom-Json }
+            catch { Write-Error "Cannot read rollback record '$file': $($_.Exception.Message)" -ErrorAction Continue; continue }
+            $check = Test-RepairBackupRecord -Record $record
+            if (-not $check.Valid) { Write-Error "Rollback record '$file' was rejected: $($check.Problems -join ' ')" -ErrorAction Continue; continue }
+
+            $plan = [pscustomobject]@{
+                DisplayName = $record.AppId; RequesterAccount = $null; RequesterSid = $null; RequestedRight = $null; Classification = $null
+                ComputerName = $record.ComputerName; Clsid = $null; AppId = $record.AppId; RegistryView = $record.RegistryView
+                RegistryPath = $record.RegistryPath; ValueName = $record.ValueName; OriginalDescriptorHash = $record.AppliedValueHash
+                OriginalAcl = $null; ProposedChanges = $(if ($record.OriginalValueExists) { 'Write back the original value' } else { 'Delete the value created by repair' })
+                PlanId = (@($record.PlanId) -join ', ')
+            }
+            $emit = { param($Status, $Message, $Hash, $Acl) New-RepairResult -Plan $plan -Status $Status -Message $Message -BackupId $record.BackupId -BackupPath $file -ResultHash $Hash -ResultAcl $Acl -StartedAt $started }
+
+            $target = Get-AppIdTarget -AppId $record.AppId -ValueName $record.ValueName
+            if (-not $target) { & $emit 'Conflict' 'The AppID key no longer exists.'; continue }
+            $currentHash = Get-BytesHash $(if ($target.ValueExists) { $target.ValueBytes } else { $null })
+            if ($currentHash -eq $record.OriginalValueHash) { & $emit 'Restored' 'The value is already in its original state; nothing was written.' $currentHash; continue }
+            if ($currentHash -ne $record.AppliedValueHash) { & $emit 'Conflict' 'The value changed after the repair; the newer configuration was not overwritten.' $currentHash; continue }
+
+            if (-not $PSCmdlet.ShouldProcess("HKLM\$($record.RegistryPath)\$($record.ValueName) [$($record.RegistryView)]", $plan.ProposedChanges)) { continue }
+            try {
+                $readBack = Set-AppIdPermissionValue -View $record.RegistryView -RegistryPath $record.RegistryPath -ValueName $record.ValueName -Bytes $check.OriginalBytes
+                $hash = Get-BytesHash $readBack
+                if ($hash -eq $record.OriginalValueHash) { & $emit 'Restored' 'The original value was restored and verified.' $hash (Format-ComAclText $readBack) }
+                else { & $emit 'RollbackFailed' 'The restored value did not match the original on read-back.' $hash (Format-ComAclText $readBack) }
+            }
+            catch {
+                if (Test-AccessDeniedError $_) { & $emit 'AccessDenied' "The key's permissions do not allow this write. ($($_.Exception.Message))" $currentHash }
+                else { & $emit 'RollbackFailed' "The restore failed: $($_.Exception.Message)" $currentHash }
+            }
+        }
+    }
+}
+
+Export-ModuleMember -Function 'Get-Dcom10016Report', 'New-Dcom10016Filter', 'New-Dcom10016RepairPlan', 'Repair-Dcom10016Permission', 'Restore-Dcom10016Permission' -Alias 'New-Dcom10016SuppressionQuery'
