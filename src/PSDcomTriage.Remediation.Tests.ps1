@@ -392,6 +392,33 @@ Describe 'PSDcomTriage remediation (pure functions)' {
         }
     }
 
+    Context 'Event evidence' {
+        BeforeAll {
+            $script:EvidenceSnapshot = [pscustomobject]@{
+                Clsid = '{5D3A1B6E-8C4F-4E2A-9B7D-1F0E2C3A4B5D}'; AppId = '{7A9C2E41-3B5D-4F6E-8A1B-2C3D4E5F6A7B}'; Right = 'Launch'
+            }
+            $script:RawXml = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-DistributedCOM' EventSourceName='DCOM'/><EventID Qualifiers='0'>10016</EventID><TimeCreated SystemTime='2026-12-23T21:13:04.4648189Z'/><EventRecordID>4114</EventRecordID></System><ProcessingErrorData><ErrorCode>13</ErrorCode><DataItemName></DataItemName><EventPayload>6100700070006C00690063006100740069006F006E002D007300700065006300690066006900630000004C006F00630061006C0000004C00610075006E006300680000007B00350044003300410031004200360045002D0038004300340046002D0034004500320041002D0039004200370044002D003100460030004500320043003300410034004200350044007D0000007B00370041003900430032004500340031002D0033004200350044002D0034004600360045002D0038004100310042002D003200430033004400340045003500460036004100370042007D0000004E005400200041005500540048004F00520049005400590000004C004F00430041004C0020005300450052005600490043004500000053002D0031002D0035002D003100390000004C006F00630061006C0048006F0073007400200028005500730069006E00670020004C005200500043002900000055006E0061007600610069006C00610062006C006500000055006E0061007600610069006C00610062006C006500000000000000</EventPayload></ProcessingErrorData></Event>"
+        }
+
+        It 'Accepts a raw-payload event as evidence for the matching requester' {
+            InModuleScope PSDcomTriage -Parameters @{ Snapshot = $script:EvidenceSnapshot; Xml = $script:RawXml } {
+                param($Snapshot, $Xml)
+                $script:EvidenceXml = $Xml
+                Mock Get-WinEvent { [pscustomobject]@{ Xml = $script:EvidenceXml } | Add-Member -MemberType ScriptMethod -Name ToXml -Value { $this.Xml } -PassThru }
+                Find-Dcom10016Evidence -Snapshot $Snapshot -Sid 'S-1-5-19' | Should -BeNullOrEmpty
+            }
+        }
+
+        It 'Rejects the same event for a different requester SID' {
+            InModuleScope PSDcomTriage -Parameters @{ Snapshot = $script:EvidenceSnapshot; Xml = $script:RawXml } {
+                param($Snapshot, $Xml)
+                $script:EvidenceXml = $Xml
+                Mock Get-WinEvent { [pscustomobject]@{ Xml = $script:EvidenceXml } | Add-Member -MemberType ScriptMethod -Name ToXml -Value { $this.Xml } -PassThru }
+                Find-Dcom10016Evidence -Snapshot $Snapshot -Sid 'S-1-5-20' | Should -Match 'No 10016 event'
+            }
+        }
+    }
+
     Context 'Public surface' {
         It 'Exports the three remediation cmdlets with ShouldProcess on the two that write' {
             (Get-Command New-Dcom10016RepairPlan).Parameters.Keys | Should -Not -Contain 'WhatIf'

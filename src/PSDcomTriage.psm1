@@ -1501,10 +1501,10 @@ function Get-AppIdTarget {
 
 function Find-Dcom10016Evidence {
     <# Confirms that the System log still holds a local 10016 event for this CLSID, AppID, SID and right,
-       so the plan rests on what Windows logged rather than on the caller's object. #>
-    param([Parameter(Mandatory)]$Snapshot, [Parameter(Mandatory)][string]$Sid, [int]$MaxEvents = 2000)
-    $safeSid = ConvertTo-SafeXPathValue $Sid
-    $xpath = "*[System[Provider[@Name='Microsoft-Windows-DistributedCOM'] and (EventID=10016)]] and *[EventData[Data[@Name='param8']='$safeSid']]"
+       so the plan rests on what Windows logged rather than on the caller's object. The SID is matched after
+       parsing, not in XPath, because events that failed to render carry their data only as a raw payload. #>
+    param([Parameter(Mandatory)]$Snapshot, [Parameter(Mandatory)][string]$Sid, [int]$MaxEvents = 5000)
+    $xpath = "*[System[Provider[@Name='Microsoft-Windows-DistributedCOM'] and (EventID=10016)]]"
     $events = @()
     try { $events = @(Get-WinEvent -LogName System -FilterXPath $xpath -MaxEvents $MaxEvents -ErrorAction Stop) }
     catch {
@@ -1512,7 +1512,7 @@ function Find-Dcom10016Evidence {
     }
     $matched = foreach ($e in $events) {
         $p = try { ConvertFrom-Dcom10016Xml -Xml $e.ToXml() } catch { $null }
-        if ($p -and $p.Clsid -eq $Snapshot.Clsid -and $p.AppId -eq $Snapshot.AppId -and $p.Right -eq $Snapshot.Right) { $p }
+        if ($p -and $p.Sid -eq $Sid -and $p.Clsid -eq $Snapshot.Clsid -and $p.AppId -eq $Snapshot.AppId -and $p.Right -eq $Snapshot.Right) { $p }
     }
     $matched = @($matched)
     if (-not $matched.Count) { return "No 10016 event for this CLSID, AppID, SID and right remains in the System log; re-run Get-Dcom10016Report." }
