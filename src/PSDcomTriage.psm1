@@ -1567,11 +1567,12 @@ function Write-RepairBackup {
     <# Persists the rollback record and reads it back; the caller writes nothing to the registry unless this succeeds. #>
     param([Parameter(Mandatory)]$Record, [Parameter(Mandatory)][string]$Directory)
     if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
-        $null = New-Item -Path $Directory -ItemType Directory -Force
+        # The caller's ShouldProcess already covers this write; without -Confirm:$false the inner cmdlets prompt again.
+        $null = New-Item -Path $Directory -ItemType Directory -Force -Confirm:$false -WhatIf:$false
         # Only administrators and SYSTEM may read or plant rollback records: restore writes their content back to HKLM.
         $acl = Get-Acl -LiteralPath $Directory
         $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', [System.Security.AccessControl.AccessControlSections]::Access)
-        Set-Acl -LiteralPath $Directory -AclObject $acl
+        Set-Acl -LiteralPath $Directory -AclObject $acl -Confirm:$false -WhatIf:$false
     }
     $name = '{0}_{1}_{2}_{3}.json' -f ([datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ')), ($Record.AppId -replace '[{}]', ''), $Record.ValueName, $Record.BackupId.Substring(0, 8)
     $path = Join-Path -Path $Directory -ChildPath $name
