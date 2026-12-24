@@ -1,6 +1,6 @@
 @{
     RootModule           = 'PSDcomTriage.psm1'
-    ModuleVersion        = '1.4.3'
+    ModuleVersion        = '1.4.4'
     GUID                 = 'a847e9b2-6c1d-4e9f-9b3a-7f2d1c8e5a40'
     Author               = 'Zafer Balkan'
     Description          = 'Triage, enrichment and Event Viewer XML filter generator for Windows DCOM Event ID 10016, with optional backed-up repair of application-specific DCOM permissions.'
